@@ -43,7 +43,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # ТОКЕНЫ БЕРУТСЯ ТОЛЬКО ИЗ RENDER (Environment Variables)
 MEMO_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-# Возвращен твой ID по умолчанию, чтобы админка работала без настройки в Render
+# Твой ID по умолчанию
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5877375975") or "5877375975")
 
 DATA_DIR = os.getenv("MEMOFEY_DIR", BASE_DIR).strip() or BASE_DIR
@@ -99,8 +99,9 @@ SESSION.headers.update(HTTP_HEADERS)
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
 GEN_SEM = asyncio.Semaphore(1)
 
-# Буфер для сбора альбомов (до 20 фото за раз)
-ALBUM_BUFFERS: dict[str, list] = {}
+# Буферы для умной загрузки (собираем все фото за 1.5 сек)
+UPLOAD_BUFFERS: dict[int, list] = {}
+UPLOAD_TIMERS: dict[int, asyncio.Task] = {}
 
 
 def _retry_after_seconds(resp, default: float) -> float:
@@ -1722,31 +1723,28 @@ async def _process_upload_batch(context, chat_id: int, user_id: int, messages: l
     """Фоновая обработка пачки фото (от 1 до 20)."""
     try:
         status = await context.bot.send_message(chat_id, f"⏳ Обрабатываю {len(messages)} фото…")
-    except Exception:
+    except Exception as e:
+        print("Status error:", e)
         status = None
 
     saved = 0
     for msg in messages:
         try:
-            if msg.photo:
-                file_id = msg.photo[-1].file_id
-            elif msg.document:
-                file_id = msg.document.file_id
-            else:
-                continue
-                
+            file_id = msg.photo[-1].file_id if msg.photo else msg.document.file_id
             file = await context.bot.get_file(file_id)
             raw = bytes(await file.download_as_bytearray())
             if len(raw) > MAX_UPLOAD_BYTES:
                 continue
-                
             path = await asyncio.to_thread(save_upload_sync, raw, user_id)
             await asyncio.to_thread(ensure_preview, path)
             saved += 1
         except Exception as e:
-            print(f"Upload error: {e}")
+            print("Upload item error:", e)
             continue
-            
+
+    # Принудительно сбрасываем ожидание загрузки только когда всё закончили
+    context.user_data["flow"] = None
+
     if status:
         try:
             if saved > 0:
@@ -1757,7 +1755,12 @@ async def _process_upload_batch(context, chat_id: int, user_id: int, messages: l
             else:
                 await status.edit_text("❌ Не удалось сохранить ни одного фото.", reply_markup=main_kb(user_id))
         except Exception as e:
-            print(f"Edit status error: {e}")
+            print("Edit status error:", e)
+            try:
+                # Если редактирование не удалось, просто шлем новое сообщение
+                await context.bot.send_message(chat_id, f"✅ Сохранено шаблонов: {saved}.", reply_markup=main_kb(user_id))
+            except:
+                pass
 
 
 async def ai_generate(context, chat_id: int, ud, message) -> None:
@@ -1854,6 +1857,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         ud = context.user_data
         flow = ud.get("flow")
 
+        # Ответы админа в поддержку
         if is_admin(user.id) and message.reply_to_message:
             target = ADMIN_REPLY_MAP.get(message.reply_to_message.message_id)
             if target:
@@ -1864,23 +1868,23 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if message.photo or (message.document and (message.document.mime_type or "").startswith("image/")):
             if flow == "wait_upload":
                 await track_user(user.id)
-                gid = message.media_group_id
-                ud["flow"] = None # Сразу сбрасываем режим загрузки, чтобы не ждать конца
+                user_id = user.id
                 
-                if gid:
-                    # Собираем альбом (до 20 фото)
-                    is_new = gid not in ALBUM_BUFFERS
-                    ALBUM_BUFFERS.setdefault(gid, []).append(message)
-                    if is_new:
-                        async def _wait_and_process(gid=gid, chat_id=chat.id, user_id=user.id, ctx=context):
-                            await asyncio.sleep(2.5)  # Ждем, пока Телеграм пришлет все фото
-                            msgs = ALBUM_BUFFERS.pop(gid, [])
-                            if msgs:
-                                await _process_upload_batch(ctx, chat_id, user_id, msgs)
-                        spawn_background(context, _wait_and_process())
-                else:
-                    # Одиночное фото
-                    spawn_background(context, _process_upload_batch(context, chat.id, user.id, [message]))
+                if user_id not in UPLOAD_BUFFERS:
+                    UPLOAD_BUFFERS[user_id] = []
+                UPLOAD_BUFFERS[user_id].append(message)
+                
+                if user_id in UPLOAD_TIMERS:
+                    UPLOAD_TIMERS[user_id].cancel()
+                    
+                async def process_later():
+                    await asyncio.sleep(1.5)
+                    msgs = UPLOAD_BUFFERS.pop(user_id, [])
+                    UPLOAD_TIMERS.pop(user_id, None)
+                    if msgs:
+                        await _process_upload_batch(context, chat.id, user_id, msgs)
+                        
+                UPLOAD_TIMERS[user_id] = asyncio.create_task(process_later())
                 return
             elif flow == "neuro":
                 await track_user(user.id)
@@ -1895,12 +1899,29 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         if not is_private and flow is None and text not in GROUP_ALLOWED_TEXTS:
             return
+        
         await track_user(user.id)
 
+        # Кнопки, которые всегда имеют приоритет над любым flow
         if text in EXIT_BUTTONS:
             ud.clear()
             await message.reply_text("🏠 Главное меню:", reply_markup=main_kb(user.id))
             return
+            
+        if text == "🛠 Админка" and is_admin(user.id):
+            ud["flow"] = "admin"
+            await message.reply_text("🛠 Админ-панель:", reply_markup=ADMIN_KB)
+            return
+            
+        if text == "📸 Загрузить":
+            ud["flow"] = "wait_upload"
+            await message.reply_text(
+                "📸 Пришли фото (можно сразу альбом до 20 штук) — они станут шаблонами.\n"
+                "Отмена: «◀️ Назад».", reply_markup=UPLOAD_KB,
+            )
+            return
+
+        # Обработка состояний (flow)
         if flow == "wait_upload":
             await message.reply_text("📸 Пришли именно фото.", reply_markup=UPLOAD_KB)
             return
@@ -1955,6 +1976,13 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             ud["flow"] = "admin"
             await message.reply_text("📢 Подтверди рассылку:\n" + text[:1500], reply_markup=CONFIRM_KB)
             return
+        if flow == "wait_text":
+            top, bottom = parse_caption(text)
+            await send_meme(context, chat.id, top, bottom, ud.get("chosen_template"), message.message_id)
+            ud["flow"] = "caption"
+            return
+
+        # Обычные кнопки меню
         if text == "🎲 Случайная надпись":
             await random_meme(context, chat.id, ud.get("chosen_template"))
             return
@@ -1968,11 +1996,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if text == "🧠 Нейросеть":
             await ai_generate(context, chat.id, ud, message)
             return
-        if flow == "wait_text":
-            top, bottom = parse_caption(text)
-            await send_meme(context, chat.id, top, bottom, ud.get("chosen_template"), message.message_id)
-            ud["flow"] = "caption"
-            return
         if text == "🎭 Шаблоны":
             ud["flow"] = "caption"
             ud.pop("chosen_template", None)
@@ -1981,13 +2004,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if text == "🖼 Выбрать шаблон":
             ud["flow"] = "pick"
             await show_template_page(context, chat.id, "pick", 0)
-            return
-        if text == "📸 Загрузить":
-            ud["flow"] = "wait_upload"
-            await message.reply_text(
-                "📸 Пришли фото (можно сразу альбом до 20 штук) — они станут шаблонами.\n"
-                "Отмена: «◀️ Назад».", reply_markup=UPLOAD_KB,
-            )
             return
         if text == "🎨 Сгенерировать картинку":
             ud["flow"] = "wait_gen_prompt"
@@ -2030,14 +2046,13 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             ud["flow"] = "wait_bottom"
             await message.reply_text("⬇️ Пришли НИЖНЮЮ фразу:", reply_markup=PHRASE_KB)
             return
+
+        # Проверка на админа перед админскими кнопками
         if not is_admin(user.id):
             if is_private:
                 await message.reply_text("ℹ️ Используй кнопки меню или /start.", reply_markup=main_kb(user.id))
             return
-        if text == "🛠 Админка":
-            ud["flow"] = "admin"
-            await message.reply_text("🛠 Админ-панель:", reply_markup=ADMIN_KB)
-            return
+            
         if text == "🗑 Удалить шаблон":
             ud["flow"] = "admin_delete"
             await show_template_page(context, chat.id, "del", 0)
