@@ -4,14 +4,6 @@
 Сгенерированные картинки НЕ сохраняются на диск вообще — только в оперативной памяти.
 На диск (в шаблоны) файл попадает ТОЛЬКО после кнопки «Добавить в шаблоны».
 Картинки: API с ключом -> при сбое бесплатный режим без токена. ПК или Render+UptimeRobot.
-
-v9.4 — ускорения:
-  • AI_CONCURRENCY (по умолчанию 4) — параллельные запросы к модели вместо одной очереди
-  • Кеши: list_templates, phrases, preview base64, AI-memory
-  • Генерация картинок в фоне — не блокирует чат
-  • Прогрев кешей на старте
-  • concurrent_updates=32, агрессивнее стриминг (0.9s)
-  • Health-сервер для UptimeRobot
 """
 from __future__ import annotations
 
@@ -23,6 +15,7 @@ import os
 import random
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -46,8 +39,12 @@ from telegram.ext import (
 logging.disable(logging.CRITICAL)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MEMO_TOKEN = os.getenv("BOT_TOKEN", "8833311389:AAHKNTM-NWeU5VZnVc7FsT6sa_-AfqTJhrA").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "5877375975"))
+
+# ТОКЕНЫ БЕРУТСЯ ТОЛЬКО ИЗ RENDER (Environment Variables)
+MEMO_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+
 DATA_DIR = os.getenv("MEMOFEY_DIR", BASE_DIR).strip() or BASE_DIR
 USER_TEMPLATES_DIR = os.path.join(DATA_DIR, "user_templates")
 PREVIEW_DIR = os.path.join(USER_TEMPLATES_DIR, ".previews")
@@ -55,7 +52,6 @@ PHRASES_FILE = os.path.join(DATA_DIR, "custom_phrases.json")
 USERS_FILE = os.path.join(DATA_DIR, "users.json")
 AI_MEMORY_FILE = os.path.join(DATA_DIR, "ai_memory.json")
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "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").strip()
 GROQ_API_URL = os.getenv("GROQ_API_URL", "https://api.groq.com/openai/v1/chat/completions")
 QWEN_MODEL = os.getenv("QWEN_MODEL", "qwen/qwen3.8-27b").strip()
 NEURO_MAX_TOKENS = int(os.getenv("NEURO_MAX_TOKENS", "1024"))
@@ -63,6 +59,7 @@ NEURO_TEMPERATURE = float(os.getenv("NEURO_TEMPERATURE", "0.4"))
 NEURO_INPUT_LIMIT = 4000
 MAX_HISTORY_MESSAGES = 24
 MAX_HISTORY_CHATS = 500
+
 # Ускорения:
 AI_CONCURRENCY = int(os.getenv("AI_CONCURRENCY", "4"))
 STREAM_EDIT_INTERVAL = float(os.getenv("STREAM_EDIT_INTERVAL", "0.9"))
@@ -74,7 +71,7 @@ READ_TIMEOUT = int(os.getenv("AI_REQUEST_TIMEOUT", "120"))
 AI_MAX_TOKENS = int(os.getenv("AI_MAX_TOKENS", "400"))
 
 POLLINATIONS_IMAGE_URL = os.getenv("POLLINATIONS_IMAGE_URL", "https://image.pollinations.ai/prompt/").rstrip("/") + "/"
-POLLINATIONS_API_KEY = "sk_GTFqRCsZiHFZBHjq3eigX2vARr6ydeid"
+POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
 GEN_WIDTH = int(os.getenv("GEN_WIDTH", "1280"))
 GEN_HEIGHT = int(os.getenv("GEN_HEIGHT", "720"))
 GEN_READ_TIMEOUT = int(os.getenv("GEN_READ_TIMEOUT", "180"))
@@ -98,8 +95,8 @@ RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
 HTTP_HEADERS = {"User-Agent": "MemofeyBot/9.4"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
-AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)   # параллельные запросы к модели
-GEN_SEM = asyncio.Semaphore(1)               # Pollinations rate-limit'ит, оставляем 1
+AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
+GEN_SEM = asyncio.Semaphore(1)
 
 
 def _retry_after_seconds(resp, default: float) -> float:
@@ -330,9 +327,6 @@ def save_json(path: str, data) -> bool:
     return False
 
 
-# ---------------------------------------------------------------------------
-# Кеш AI-памяти
-# ---------------------------------------------------------------------------
 _AI_MEMORY_CACHE: dict = {"ts": 0.0, "data": None}
 _AI_MEMORY_TTL = 3.0
 _AI_MEMORY_CACHE_LOCK = threading.RLock()
@@ -386,7 +380,6 @@ for _key in _PHRASE_KEYS:
     _value = _CUSTOM.get(_key, [])
     _CUSTOM[_key] = [p for p in _value if isinstance(p, str)] if isinstance(_value, list) else []
 
-# Кеш активных фраз
 _PHRASE_CACHE: dict[str, list[str]] = {}
 _PHRASE_CACHE_LOCK = threading.RLock()
 
@@ -553,9 +546,6 @@ def setup_dirs() -> None:
     os.makedirs(PREVIEW_DIR, exist_ok=True)
 
 
-# ---------------------------------------------------------------------------
-# Кеш шаблонов
-# ---------------------------------------------------------------------------
 _TEMPLATE_CACHE: dict = {"ts": 0.0, "files": []}
 _TEMPLATE_CACHE_TTL = 1.5
 _TEMPLATE_CACHE_LOCK = threading.RLock()
@@ -650,9 +640,6 @@ def clear_all_templates() -> int:
     return len(files)
 
 
-# ---------------------------------------------------------------------------
-# Сгенерированные картинки: ТОЛЬКО оперативная память, без записи на диск.
-# ---------------------------------------------------------------------------
 GEN_RAM: OrderedDict[str, dict] = OrderedDict()
 GEN_RAM_LOCK = threading.RLock()
 
@@ -1219,9 +1206,6 @@ def _extract_meme_lines(content: str) -> tuple[str, str]:
     return "", lines[0][:200]
 
 
-# ---------------------------------------------------------------------------
-# Кеш base64 превью
-# ---------------------------------------------------------------------------
 _PREVIEW_B64_CACHE: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
 _PREVIEW_B64_LOCK = threading.RLock()
 _PREVIEW_B64_CAP = 256
@@ -1327,9 +1311,6 @@ async def generate_ai_caption(image_path: str) -> dict | None:
     return None
 
 
-# ---------------------------------------------------------------------------
-# Нейрофей: та же Qwen 27B (QWEN_MODEL), стриминг. Байты -> UTF-8 вручную.
-# ---------------------------------------------------------------------------
 NEURO_SYSTEM_PROMPT = (
     "Ты — Нейрофей, дружелюбный ассистент внутри бота мемофея. "
     "Отвечай на русском языке, по сути, кратко: 1-6 предложений, если не просят подробнее. "
@@ -1646,9 +1627,6 @@ async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
         ud.pop("neuro_busy", None)
 
 
-# ---------------------------------------------------------------------------
-# Обработчики Мемофея
-# ---------------------------------------------------------------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_message or not update.effective_chat:
         return
@@ -2280,7 +2258,6 @@ def prepare_environment() -> None:
 
 
 async def warmup_caches() -> None:
-    """Прогревает кеши на старте, чтобы первые запросы были быстрыми."""
     try:
         files = await asyncio.to_thread(list_templates)
     except Exception:
@@ -2306,9 +2283,7 @@ async def health_handler(request):
 
 
 async def start_health_server() -> None:
-    port_env = os.getenv("PORT", "").strip()
-    if not port_env:
-        return
+    port_env = os.getenv("PORT", "10000").strip()
     try:
         port = int(port_env)
     except ValueError:
@@ -2323,7 +2298,7 @@ async def start_health_server() -> None:
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=port, reuse_address=True)
     await site.start()
-    print(f"✅ Health на :{port} (/health, /ping) — для UptimeRobot")
+    print(f"✅ Health на :{port} (/health, /ping) — для UptimeRobot", flush=True)
 
 
 def build_memo_app() -> Application:
@@ -2350,7 +2325,10 @@ def build_memo_app() -> Application:
 
 async def run_all() -> None:
     await asyncio.to_thread(prepare_environment)
+    
+    # 1. СНАЧАЛА открываем порт, чтобы Render перестал паниковать
     await start_health_server()
+    
     await warmup_caches()
     apps = [build_memo_app()]
     initialized: list[Application] = []
@@ -2374,7 +2352,8 @@ async def run_all() -> None:
             )
         print(
             f"✅ Мемофей v9.4 запущен. Модель: {QWEN_MODEL}. "
-            f"AI_CONCURRENCY={AI_CONCURRENCY}. Генерации в RAM. Остановка — Ctrl+C."
+            f"AI_CONCURRENCY={AI_CONCURRENCY}. Генерации в RAM. Остановка — Ctrl+C.",
+            flush=True
         )
         await asyncio.Event().wait()
     finally:
@@ -2397,9 +2376,30 @@ async def run_all() -> None:
 
 
 def main() -> None:
-    if not MEMO_TOKEN or not TOKEN_PATTERN.match(MEMO_TOKEN):
-        print("❌ Проверьте токен бота (BOT_TOKEN).")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+
+    raw = os.getenv("BOT_TOKEN")
+    src = "env" if raw is not None else "default-in-code"
+    token = (raw if raw is not None else MEMO_TOKEN or "").strip().strip('"\'')
+
+    print("=" * 60, flush=True)
+    print(f"🔑 Источник токена: {src}", flush=True)
+    print(f"🔑 Длина токена: {len(token)}", flush=True)
+    if token:
+        print(f"🔑 Превью токена: {token[:6]}…{token[-4:]}", flush=True)
+    print("=" * 60, flush=True)
+
+    if not token:
+        print("❌ BOT_TOKEN пустой или не задан в Render (Settings -> Environment Variables)", flush=True)
         return
+    if len(token) < 20:
+        print("❌ BOT_TOKEN слишком короткий, проверь переменную", flush=True)
+        return
+
+    global MEMO_TOKEN
+    MEMO_TOKEN = token
+
     while True:
         try:
             asyncio.run(run_all())
@@ -2407,7 +2407,7 @@ def main() -> None:
         except (KeyboardInterrupt, SystemExit):
             return
         except Exception as exc:
-            print(f"⚠️ Сбой процесса: {str(exc)[:200]}. Перезапуск через 10 секунд…")
+            print(f"⚠️ Сбой процесса: {str(exc)[:200]}. Перезапуск через 10 секунд…", flush=True)
             try:
                 time.sleep(10)
             except KeyboardInterrupt:
