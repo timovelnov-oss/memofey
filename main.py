@@ -43,7 +43,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # ТОКЕНЫ БЕРУТСЯ ТОЛЬКО ИЗ RENDER (Environment Variables)
 MEMO_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+# Возвращен твой ID по умолчанию, чтобы админка работала без настройки в Render
+ADMIN_ID = int(os.getenv("ADMIN_ID", "5877375975") or "5877375975")
 
 DATA_DIR = os.getenv("MEMOFEY_DIR", BASE_DIR).strip() or BASE_DIR
 USER_TEMPLATES_DIR = os.path.join(DATA_DIR, "user_templates")
@@ -1719,7 +1720,11 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def _process_upload_batch(context, chat_id: int, user_id: int, messages: list) -> None:
     """Фоновая обработка пачки фото (от 1 до 20)."""
-    status = await context.bot.send_message(chat_id, f"⏳ Обрабатываю {len(messages)} фото…")
+    try:
+        status = await context.bot.send_message(chat_id, f"⏳ Обрабатываю {len(messages)} фото…")
+    except Exception:
+        status = None
+
     saved = 0
     for msg in messages:
         try:
@@ -1738,19 +1743,21 @@ async def _process_upload_batch(context, chat_id: int, user_id: int, messages: l
             path = await asyncio.to_thread(save_upload_sync, raw, user_id)
             await asyncio.to_thread(ensure_preview, path)
             saved += 1
-        except Exception:
+        except Exception as e:
+            print(f"Upload error: {e}")
             continue
             
-    # Сбрасываем состояние загрузки
-    context.user_data["flow"] = None
-    
-    if saved > 0:
-        await status.edit_text(
-            f"✅ Сохранено шаблонов: {saved}.\nДоступны в «🎭 Шаблоны» и «🖼 Выбрать шаблон».",
-            reply_markup=main_kb(user_id)
-        )
-    else:
-        await status.edit_text("❌ Не удалось сохранить ни одного фото.", reply_markup=main_kb(user_id))
+    if status:
+        try:
+            if saved > 0:
+                await status.edit_text(
+                    f"✅ Сохранено шаблонов: {saved}.\nДоступны в «🎭 Шаблоны» и «🖼 Выбрать шаблон».",
+                    reply_markup=main_kb(user_id)
+                )
+            else:
+                await status.edit_text("❌ Не удалось сохранить ни одного фото.", reply_markup=main_kb(user_id))
+        except Exception as e:
+            print(f"Edit status error: {e}")
 
 
 async def ai_generate(context, chat_id: int, ud, message) -> None:
@@ -1858,20 +1865,22 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if flow == "wait_upload":
                 await track_user(user.id)
                 gid = message.media_group_id
+                ud["flow"] = None # Сразу сбрасываем режим загрузки, чтобы не ждать конца
+                
                 if gid:
                     # Собираем альбом (до 20 фото)
                     is_new = gid not in ALBUM_BUFFERS
                     ALBUM_BUFFERS.setdefault(gid, []).append(message)
                     if is_new:
-                        async def _wait_and_process(gid=gid, chat_id=chat.id, user_id=user.id):
+                        async def _wait_and_process(gid=gid, chat_id=chat.id, user_id=user.id, ctx=context):
                             await asyncio.sleep(2.5)  # Ждем, пока Телеграм пришлет все фото
                             msgs = ALBUM_BUFFERS.pop(gid, [])
                             if msgs:
-                                await _process_upload_batch(context, chat_id, user_id, msgs)
-                        asyncio.create_task(_wait_and_process())
+                                await _process_upload_batch(ctx, chat_id, user_id, msgs)
+                        spawn_background(context, _wait_and_process())
                 else:
                     # Одиночное фото
-                    asyncio.create_task(_process_upload_batch(context, chat.id, user.id, [message]))
+                    spawn_background(context, _process_upload_batch(context, chat.id, user.id, [message]))
                 return
             elif flow == "neuro":
                 await track_user(user.id)
