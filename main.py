@@ -98,6 +98,9 @@ SESSION.headers.update(HTTP_HEADERS)
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
 GEN_SEM = asyncio.Semaphore(1)
 
+# Буфер для сбора альбомов (до 20 фото за раз)
+ALBUM_BUFFERS: dict[str, list] = {}
+
 
 def _retry_after_seconds(resp, default: float) -> float:
     try:
@@ -1714,34 +1717,40 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await message.reply_text("🧹 Контекст Нейрофея очищен.")
 
 
-async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    ud = context.user_data
-    if ud.get("upload_busy"):
-        return
-    ud["upload_busy"] = True
-    status = await message.reply_text("⏳ Проверяю и сохраняю шаблон…")
-    try:
-        if not message.photo:
-            raise ValueError("Нужно фото, а не другой тип медиа.")
-        file = await context.bot.get_file(message.photo[-1].file_id)
-        raw = bytes(await file.download_as_bytearray())
-        if len(raw) > MAX_UPLOAD_BYTES:
-            raise ValueError("Файл слишком большой (макс. 15 МБ).")
-        path = await asyncio.to_thread(save_upload_sync, raw, update.effective_user.id)
-        await asyncio.to_thread(ensure_preview, path)
-        await status.edit_text(
-            "✅ Сохранено! Шаблон доступен в «🎭 Шаблоны» и «🖼 Выбрать шаблон».",
-            reply_markup=main_kb(update.effective_user.id),
-        )
-    except Exception as exc:
+async def _process_upload_batch(context, chat_id: int, user_id: int, messages: list) -> None:
+    """Фоновая обработка пачки фото (от 1 до 20)."""
+    status = await context.bot.send_message(chat_id, f"⏳ Обрабатываю {len(messages)} фото…")
+    saved = 0
+    for msg in messages:
         try:
-            await status.edit_text(f"❌ Не удалось сохранить: {exc}", reply_markup=main_kb(update.effective_user.id))
-        except TelegramError:
-            pass
-    finally:
-        ud["flow"] = None
-        ud.pop("upload_busy", None)
+            if msg.photo:
+                file_id = msg.photo[-1].file_id
+            elif msg.document:
+                file_id = msg.document.file_id
+            else:
+                continue
+                
+            file = await context.bot.get_file(file_id)
+            raw = bytes(await file.download_as_bytearray())
+            if len(raw) > MAX_UPLOAD_BYTES:
+                continue
+                
+            path = await asyncio.to_thread(save_upload_sync, raw, user_id)
+            await asyncio.to_thread(ensure_preview, path)
+            saved += 1
+        except Exception:
+            continue
+            
+    # Сбрасываем состояние загрузки
+    context.user_data["flow"] = None
+    
+    if saved > 0:
+        await status.edit_text(
+            f"✅ Сохранено шаблонов: {saved}.\nДоступны в «🎭 Шаблоны» и «🖼 Выбрать шаблон».",
+            reply_markup=main_kb(user_id)
+        )
+    else:
+        await status.edit_text("❌ Не удалось сохранить ни одного фото.", reply_markup=main_kb(user_id))
 
 
 async def ai_generate(context, chat_id: int, ud, message) -> None:
@@ -1844,10 +1853,26 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 await answer_support(context, message, target)
                 return
 
+        # Обработка фото
         if message.photo or (message.document and (message.document.mime_type or "").startswith("image/")):
             if flow == "wait_upload":
                 await track_user(user.id)
-                await handle_upload(update, context)
+                gid = message.media_group_id
+                if gid:
+                    # Собираем альбом (до 20 фото)
+                    is_new = gid not in ALBUM_BUFFERS
+                    ALBUM_BUFFERS.setdefault(gid, []).append(message)
+                    if is_new:
+                        async def _wait_and_process(gid=gid, chat_id=chat.id, user_id=user.id):
+                            await asyncio.sleep(2.5)  # Ждем, пока Телеграм пришлет все фото
+                            msgs = ALBUM_BUFFERS.pop(gid, [])
+                            if msgs:
+                                await _process_upload_batch(context, chat_id, user_id, msgs)
+                        asyncio.create_task(_wait_and_process())
+                else:
+                    # Одиночное фото
+                    asyncio.create_task(_process_upload_batch(context, chat.id, user.id, [message]))
+                return
             elif flow == "neuro":
                 await track_user(user.id)
                 await neuro_answer(context, chat.id, ud, message)
@@ -1951,7 +1976,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if text == "📸 Загрузить":
             ud["flow"] = "wait_upload"
             await message.reply_text(
-                "📸 Пришли фото — оно станет шаблоном.\nОтмена: «◀️ Назад».", reply_markup=UPLOAD_KB,
+                "📸 Пришли фото (можно сразу альбом до 20 штук) — они станут шаблонами.\n"
+                "Отмена: «◀️ Назад».", reply_markup=UPLOAD_KB,
             )
             return
         if text == "🎨 Сгенерировать картинку":
@@ -2291,12 +2317,9 @@ async def start_health_server() -> None:
     from aiohttp import web
     app = web.Application()
     
-    # Регистрируем только GET. aiohttp автоматически добавит HEAD.
     app.router.add_get("/", health_handler)
     app.router.add_get("/health", health_handler)
     app.router.add_get("/ping", health_handler)
-    
-    # Catch-all для UptimeRobot (без конфликта HEAD)
     app.router.add_route("*", "/{tail:.*}", health_handler)
     
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=1.0)
@@ -2331,20 +2354,18 @@ def build_memo_app() -> Application:
 async def run_all() -> None:
     await asyncio.to_thread(prepare_environment)
     
-    # 1. СНАЧАЛА открываем порт, чтобы Render перестал паниковать
     print("⏳ Открываю порт для Render...", flush=True)
     await start_health_server()
     print("✅ Порт открыт! (Render больше не будет ругаться)", flush=True)
     
     await warmup_caches()
     
-    # Мягкая проверка токена (чтобы процесс не падал)
     global MEMO_TOKEN
     if not MEMO_TOKEN or len(MEMO_TOKEN) < 20:
         print("❌ КРИТИЧЕСКАЯ ОШИБКА: токен не задан или слишком короткий!", flush=True)
         print("👉 Проверь переменную BOT_TOKEN в Render (Settings -> Environment Variables).", flush=True)
         print("⚠️ Сервер работает, но бот не отвечает. Исправь токен и сделай редеплой.", flush=True)
-        await asyncio.Event().wait() # Вешаем процесс навсегда
+        await asyncio.Event().wait()
         return
         
     apps = [build_memo_app()]
