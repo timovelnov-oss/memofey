@@ -2327,9 +2327,21 @@ async def run_all() -> None:
     await asyncio.to_thread(prepare_environment)
     
     # 1. СНАЧАЛА открываем порт, чтобы Render перестал паниковать
+    print("⏳ Открываю порт для Render...", flush=True)
     await start_health_server()
+    print("✅ Порт открыт! (Render больше не будет ругаться)", flush=True)
     
     await warmup_caches()
+    
+    # Мягкая проверка токена (чтобы процесс не падал)
+    global MEMO_TOKEN
+    if not MEMO_TOKEN or len(MEMO_TOKEN) < 20:
+        print("❌ КРИТИЧЕСКАЯ ОШИБКА: токен не задан или слишком короткий!", flush=True)
+        print("👉 Проверь переменную BOT_TOKEN в Render (Settings -> Environment Variables).", flush=True)
+        print("⚠️ Сервер работает, но бот не отвечает. Исправь токен и сделай редеплой.", flush=True)
+        await asyncio.Event().wait() # Вешаем процесс навсегда
+        return
+        
     apps = [build_memo_app()]
     initialized: list[Application] = []
     try:
@@ -2352,7 +2364,7 @@ async def run_all() -> None:
             )
         print(
             f"✅ Мемофей v9.4 запущен. Модель: {QWEN_MODEL}. "
-            f"AI_CONCURRENCY={AI_CONCURRENCY}. Генерации в RAM. Остановка — Ctrl+C.",
+            f"AI_CONCURRENCY={AI_CONCURRENCY}. Остановка — Ctrl+C.",
             flush=True
         )
         await asyncio.Event().wait()
@@ -2376,12 +2388,27 @@ async def run_all() -> None:
 
 
 def main() -> None:
+    # ОБЯЗАТЕЛЬНО В САМОМ НАЧАЛЕ ФУНКЦИИ
+    global MEMO_TOKEN
+
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
 
-    raw = os.getenv("BOT_TOKEN")
-    src = "env" if raw is not None else "default-in-code"
-    token = (raw if raw is not None else MEMO_TOKEN or "").strip().strip('"\'')
+    raw_bot = os.getenv("BOT_TOKEN")
+    raw_memo = os.getenv("MEMO_TOKEN")
+    
+    token = ""
+    src = "default-in-code"
+
+    if raw_bot is not None:
+        token = raw_bot.strip().strip('"\'')
+        src = "env BOT_TOKEN"
+    elif raw_memo is not None:
+        token = raw_memo.strip().strip('"\'')
+        src = "env MEMO_TOKEN"
+    elif MEMO_TOKEN:
+        token = MEMO_TOKEN.strip().strip('"\'')
+        src = "default-in-code"
 
     print("=" * 60, flush=True)
     print(f"🔑 Источник токена: {src}", flush=True)
@@ -2390,14 +2417,6 @@ def main() -> None:
         print(f"🔑 Превью токена: {token[:6]}…{token[-4:]}", flush=True)
     print("=" * 60, flush=True)
 
-    if not token:
-        print("❌ BOT_TOKEN пустой или не задан в Render (Settings -> Environment Variables)", flush=True)
-        return
-    if len(token) < 20:
-        print("❌ BOT_TOKEN слишком короткий, проверь переменную", flush=True)
-        return
-
-    global MEMO_TOKEN
     MEMO_TOKEN = token
 
     while True:
