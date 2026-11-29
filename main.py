@@ -2290,10 +2290,15 @@ async def start_health_server() -> None:
         return
     from aiohttp import web
     app = web.Application()
-    for path in ("/", "/health", "/ping"):
-        app.router.add_get(path, health_handler)
-        app.router.add_head(path, health_handler)
+    
+    # Регистрируем только GET. aiohttp автоматически добавит HEAD.
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
+    app.router.add_get("/ping", health_handler)
+    
+    # Catch-all для UptimeRobot (без конфликта HEAD)
     app.router.add_route("*", "/{tail:.*}", health_handler)
+    
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=1.0)
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=port, reuse_address=True)
@@ -2388,7 +2393,6 @@ async def run_all() -> None:
 
 
 def main() -> None:
-    # ОБЯЗАТЕЛЬНО В САМОМ НАЧАЛЕ ФУНКЦИИ
     global MEMO_TOKEN
 
     if hasattr(sys.stdout, "reconfigure"):
