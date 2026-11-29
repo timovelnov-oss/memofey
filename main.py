@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
 import logging
 import os
@@ -43,7 +44,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # ТОКЕНЫ БЕРУТСЯ ТОЛЬКО ИЗ RENDER (Environment Variables)
 MEMO_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-# Твой ID по умолчанию
+# Возвращен твой ID по умолчанию, чтобы админка работала без настройки в Render
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5877375975") or "5877375975")
 
 DATA_DIR = os.getenv("MEMOFEY_DIR", BASE_DIR).strip() or BASE_DIR
@@ -55,7 +56,8 @@ AI_MEMORY_FILE = os.path.join(DATA_DIR, "ai_memory.json")
 
 GROQ_API_URL = os.getenv("GROQ_API_URL", "https://api.groq.com/openai/v1/chat/completions")
 QWEN_MODEL = os.getenv("QWEN_MODEL", "qwen/qwen3.8-27b").strip()
-NEURO_MAX_TOKENS = int(os.getenv("NEURO_MAX_TOKENS", "1024"))
+# Увеличили лимит токенов, чтобы влезали таблицы и длинные ответы
+NEURO_MAX_TOKENS = int(os.getenv("NEURO_MAX_TOKENS", "4096"))
 NEURO_TEMPERATURE = float(os.getenv("NEURO_TEMPERATURE", "0.4"))
 NEURO_INPUT_LIMIT = 4000
 MAX_HISTORY_MESSAGES = 24
@@ -1318,11 +1320,12 @@ async def generate_ai_caption(image_path: str) -> dict | None:
 
 NEURO_SYSTEM_PROMPT = (
     "Ты — Нейрофей, дружелюбный ассистент внутри бота мемофея. "
-    "Отвечай на русском языке, по сути, кратко: 1-6 предложений, если не просят подробнее. "
+    "Отвечай на русском языке, по сути. "
     "Без вступлений и пересказа вопроса. Без markdown (**, *, #, `, $) и LaTeX. "
     "Не выдумывай факты и числа: если данных не хватает, коротко скажи, каких именно. "
     "Лучше сказать «не знаю», чем придумать. "
-    "Показывай только готовый ответ, без служебных строк и рассуждений."
+    "Показывай только готовый ответ, без служебных строк и рассуждений. "
+    "Если тебя просят построить таблицу, используй только текстовый формат (разделяй пробелами или табами)."
 )
 NEURO_HISTORIES: OrderedDict[int, list] = OrderedDict()
 _NEURO_LOCK = threading.RLock()
@@ -1368,7 +1371,7 @@ def clean_response(text: str) -> str:
     text = text.replace("**", "")
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)
-    text = re.sub(r"(?m)^\s*[-*]{3,}\s*$", "", text)
+    # Убрал удаление горизонтальных линий, чтобы не ломать таблицы (|---|---|)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -1599,13 +1602,17 @@ async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
         async with AI_SEM:
             result = await groq_stream_chat(messages, NEURO_TEMPERATURE, NEURO_MAX_TOKENS, on_delta=on_delta)
         reply = filter_meta(clean_response(result.get("content") or ""))
+        
+        # ЗАЩИТА ОТ ПЕТЛИ: Если ответ реально пустой — выдаем ошибку.
+        # (Убрали проверку len < 50, теперь короткие ответы "Да" или "4" проходят нормально)
         if not reply:
             reason = result.get("error") or "модель не вернула ответ"
             try:
-                await status.edit_text(f"❌ Нейрофей не ответил.\nПричина: {reason}")
+                await status.edit_text(f"❌ Нейрофей не ответил.\nПричина: {reason}\nПопробуй очистить контекст (🧹).")
             except TelegramError:
                 pass
             return
+            
         neuro_append(chat_id, "user", display_text)
         neuro_append(chat_id, "assistant", reply)
         chunks = [reply[i:i + 3900] for i in range(0, len(reply), 3900)]
@@ -1757,7 +1764,6 @@ async def _process_upload_batch(context, chat_id: int, user_id: int, messages: l
         except Exception as e:
             print("Edit status error:", e)
             try:
-                # Если редактирование не удалось, просто шлем новое сообщение
                 await context.bot.send_message(chat_id, f"✅ Сохранено шаблонов: {saved}.", reply_markup=main_kb(user_id))
             except:
                 pass
