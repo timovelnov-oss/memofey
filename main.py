@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v9.4: мемы + Нейрофей на кнопке. ОДНА модель Qwen 27B (Groq), стриминг UTF-8.
-Сгенерированные картинки НЕ сохраняются на диск вообще — только в оперативной памяти.
-На диск (в шаблоны) файл попадает ТОЛЬКО после кнопки «Добавить в шаблоны».
-Картинки: API с ключом -> при сбое бесплатный режим без токена. ПК или Render+UptimeRobot.
-"""
+"""Memofey v10.0: мемы + Нейрофей (Groq/Apilsin), агент-файлы, Supabase Storage, учёт токенов."""
 from __future__ import annotations
 
 import asyncio
 import base64
-import gc
 import json
 import logging
 import os
@@ -29,7 +24,7 @@ import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from telegram import (
     BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
-    InputMediaPhoto, ReplyKeyboardMarkup, Update,
+    InputFile, InputMediaPhoto, ReplyKeyboardMarkup, Update,
 )
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
@@ -41,10 +36,9 @@ logging.disable(logging.CRITICAL)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# ТОКЕНЫ БЕРУТСЯ ТОЛЬКО ИЗ RENDER (Environment Variables)
 MEMO_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-# Возвращен твой ID по умолчанию, чтобы админка работала без настройки в Render
+APILSIN_API_KEY = os.getenv("APILSIN_API_KEY", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5877375975") or "5877375975")
 
 DATA_DIR = os.getenv("MEMOFEY_DIR", BASE_DIR).strip() or BASE_DIR
@@ -52,25 +46,42 @@ USER_TEMPLATES_DIR = os.path.join(DATA_DIR, "user_templates")
 PREVIEW_DIR = os.path.join(USER_TEMPLATES_DIR, ".previews")
 PHRASES_FILE = os.path.join(DATA_DIR, "custom_phrases.json")
 USERS_FILE = os.path.join(DATA_DIR, "users.json")
-AI_MEMORY_FILE = os.path.join(DATA_DIR, "ai_memory.json")
+USAGE_FILE = os.path.join(DATA_DIR, "usage_stats.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "neuro_settings.json")
 
 GROQ_API_URL = os.getenv("GROQ_API_URL", "https://api.groq.com/openai/v1/chat/completions")
+APILSIN_API_URL = os.getenv("APILSIN_API_URL", "https://apils.in/v1/chat/completions")
 QWEN_MODEL = os.getenv("QWEN_MODEL", "qwen/qwen3.8-27b").strip()
-# Увеличили лимит токенов, чтобы влезали таблицы и длинные ответы
+
+MODEL_REGISTRY: "OrderedDict[str, dict]" = OrderedDict([
+    ("groq", {"label": "Groq · Qwen 3.8 27B", "provider": "groq", "model": QWEN_MODEL}),
+    ("qmax", {"label": "Apilsin · Qwen 3.8 Max", "provider": "apilsin", "model": "qwen3.8-max"}),
+    ("dsf", {"label": "Apilsin · DeepSeek 4.1 Flash", "provider": "apilsin", "model": "deepseek-v4.1-flash-1017"}),
+])
+
+DEFAULT_PRICES_RUB = {
+    "qwen3.8-max": (3.73, 4.98),
+    "deepseek-v4.1-flash-1017": (1.49, 5.80),
+    f"groq:{QWEN_MODEL}": (0.0, 0.0),
+}
+try:
+    _price_override = json.loads(os.getenv("NEURO_PRICES_JSON", "") or "{}")
+    if isinstance(_price_override, dict):
+        for _k, _v in _price_override.items():
+            if isinstance(_v, (list, tuple)) and len(_v) == 2:
+                DEFAULT_PRICES_RUB[str(_k)] = (float(_v[0]), float(_v[1]))
+except Exception:
+    pass
+
 NEURO_MAX_TOKENS = int(os.getenv("NEURO_MAX_TOKENS", "4096"))
-NEURO_TEMPERATURE = float(os.getenv("NEURO_TEMPERATURE", "0.4"))
+AGENT_MAX_TOKENS = int(os.getenv("AGENT_MAX_TOKENS", "16384"))
 NEURO_INPUT_LIMIT = 4000
 MAX_HISTORY_MESSAGES = 24
 MAX_HISTORY_CHATS = 500
-
-# Ускорения:
 AI_CONCURRENCY = int(os.getenv("AI_CONCURRENCY", "4"))
 STREAM_EDIT_INTERVAL = float(os.getenv("STREAM_EDIT_INTERVAL", "0.9"))
-
-GEN_RAM_TTL = float(os.getenv("GEN_RAM_TTL", "3600"))
-GEN_RAM_CAP = int(os.getenv("GEN_RAM_CAP", "100"))
 CONNECT_TIMEOUT = 15
-READ_TIMEOUT = int(os.getenv("AI_REQUEST_TIMEOUT", "120"))
+READ_TIMEOUT = int(os.getenv("AI_REQUEST_TIMEOUT", "180"))
 AI_MAX_TOKENS = int(os.getenv("AI_MAX_TOKENS", "400"))
 
 POLLINATIONS_IMAGE_URL = os.getenv("POLLINATIONS_IMAGE_URL", "https://image.pollinations.ai/prompt/").rstrip("/") + "/"
@@ -82,6 +93,8 @@ GEN_MIN_INTERVAL = float(os.getenv("GEN_MIN_INTERVAL", "46"))
 GEN_MIN_INTERVAL_AUTH = float(os.getenv("GEN_MIN_INTERVAL_AUTH", "6"))
 GEN_MODELS = [m.strip() for m in os.getenv("GEN_MODELS", "flux,turbo").split(",") if m.strip()]
 GEN_PROMPT_MAX_LEN = 600
+GEN_RAM_TTL = float(os.getenv("GEN_RAM_TTL", "3600"))
+GEN_RAM_CAP = int(os.getenv("GEN_RAM_CAP", "100"))
 
 JPEG_QUALITY = 88
 PREVIEW_QUALITY = 72
@@ -92,16 +105,24 @@ BROADCAST_CONCURRENCY = 8
 BROADCAST_CHUNK_SIZE = 30
 BROADCAST_MAX_LEN = 3500
 PAGE_SIZE = 10
-AI_MEMORIES_CAP = 500
-TOKEN_PATTERN = re.compile(r"^\d{6,12}:[A-Za-z0-9_-]{30,64}$")
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_API_KEY = os.getenv("SUPABASE_API_KEY", "").strip()
+SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET", "memofey").strip() or "memofey"
+SUPABASE_ENABLED = bool(SUPABASE_URL and SUPABASE_API_KEY)
+SUPABASE_AUTO_UPLOAD = os.getenv("SUPABASE_AUTO_UPLOAD", "1").strip() not in ("0", "false", "no")
+SUPABASE_RESTORE = os.getenv("SUPABASE_RESTORE", "1").strip() not in ("0", "false", "no")
+SUPABASE_PUBLIC = os.getenv("SUPABASE_PUBLIC", "1").strip() not in ("0", "false", "no")
+SUPABASE_MAX_BYTES = int(os.getenv("SUPABASE_MAX_BYTES", str(25 * 1024 * 1024)))
+SB_SEM = asyncio.Semaphore(3)
+
 RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-HTTP_HEADERS = {"User-Agent": "MemofeyBot/9.4"}
+HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.0"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
 GEN_SEM = asyncio.Semaphore(1)
 
-# Буферы для умной загрузки (собираем все фото за 1.5 сек)
 UPLOAD_BUFFERS: dict[int, list] = {}
 UPLOAD_TIMERS: dict[int, asyncio.Task] = {}
 
@@ -118,6 +139,202 @@ def _retry_after_seconds(resp, default: float) -> float:
     except Exception:
         pass
     return default
+
+
+IO_LOCK = threading.RLock()
+PHRASE_LOCK = threading.RLock()
+USER_LOCK = threading.RLock()
+TEMPLATE_LOCK = threading.RLock()
+USAGE_LOCK = threading.RLock()
+SETTINGS_LOCK = threading.RLock()
+
+
+def load_json(path: str, default):
+    with IO_LOCK:
+        if not os.path.exists(path):
+            return default
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, type(default)) else default
+        except Exception:
+            return default
+
+
+def save_json(path: str, data) -> bool:
+    with IO_LOCK:
+        tmp = f"{path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            for attempt in range(3):
+                try:
+                    os.replace(tmp, path)
+                    return True
+                except OSError:
+                    if attempt < 2:
+                        time.sleep(0.5)
+                    else:
+                        shutil.move(tmp, path)
+                        return True
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            return False
+
+
+_DEFAULT_SETTINGS = {"model": "groq", "temperature": 0.4, "thinking": False, "agent": False}
+NEURO_SETTINGS = load_json(SETTINGS_FILE, dict(_DEFAULT_SETTINGS))
+if not isinstance(NEURO_SETTINGS, dict):
+    NEURO_SETTINGS = dict(_DEFAULT_SETTINGS)
+for _k, _v in _DEFAULT_SETTINGS.items():
+    NEURO_SETTINGS.setdefault(_k, _v)
+if NEURO_SETTINGS.get("model") not in MODEL_REGISTRY:
+    NEURO_SETTINGS["model"] = "groq"
+
+
+def settings_snapshot() -> dict:
+    with SETTINGS_LOCK:
+        return dict(NEURO_SETTINGS)
+
+
+def settings_update(**kw) -> dict:
+    with SETTINGS_LOCK:
+        NEURO_SETTINGS.update(kw)
+        save_json(SETTINGS_FILE, dict(NEURO_SETTINGS))
+        return dict(NEURO_SETTINGS)
+
+
+def provider_config(settings: dict) -> dict:
+    key = settings.get("model", "groq")
+    cfg = MODEL_REGISTRY.get(key) or MODEL_REGISTRY["groq"]
+    if cfg["provider"] == "apilsin":
+        return {"url": APILSIN_API_URL, "key": APILSIN_API_KEY, "model": cfg["model"],
+                "provider": "apilsin", "label": cfg["label"]}
+    return {"url": GROQ_API_URL, "key": GROQ_API_KEY, "model": cfg["model"],
+            "provider": "groq", "label": cfg["label"]}
+
+
+def price_key(provider: str, model: str) -> str:
+    if model in DEFAULT_PRICES_RUB:
+        return model
+    return f"{provider}:{model}"
+
+
+def calc_cost_rub(provider: str, model: str, tin: int, tout: int) -> float | None:
+    prices = DEFAULT_PRICES_RUB.get(price_key(provider, model))
+    if not prices:
+        return None
+    return tin / 1_000_000 * prices[0] + tout / 1_000_000 * prices[1]
+
+
+_USAGE = load_json(USAGE_FILE, {})
+if not isinstance(_USAGE, dict):
+    _USAGE = {}
+
+
+def record_usage(provider: str, model: str, tin: int, tout: int, treas: int, estimated: bool) -> None:
+    key = f"{provider}:{model}"
+    with USAGE_LOCK:
+        row = _USAGE.setdefault(key, {"in": 0, "out": 0, "reason": 0, "req": 0, "est": 0})
+        row["in"] += int(tin)
+        row["out"] += int(tout)
+        row["reason"] += int(treas)
+        row["req"] += 1
+        if estimated:
+            row["est"] += 1
+        save_json(USAGE_FILE, _USAGE)
+
+
+def usage_snapshot() -> dict:
+    with USAGE_LOCK:
+        return {k: dict(v) for k, v in _USAGE.items()}
+
+
+def usage_reset() -> None:
+    with USAGE_LOCK:
+        _USAGE.clear()
+        save_json(USAGE_FILE, _USAGE)
+
+
+def estimate_tokens(text: str) -> int:
+    return max(1, len(text or "") // 3)
+
+
+def messages_token_estimate(messages: list) -> int:
+    total = 0
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            total += estimate_tokens(c)
+        elif isinstance(c, list):
+            for part in c:
+                if part.get("type") == "text":
+                    total += estimate_tokens(part.get("text", ""))
+                elif part.get("type") == "image_url":
+                    total += 900
+    return total
+
+
+def _extract_usage(usage: dict) -> tuple[int, int, int]:
+    tin = int(usage.get("prompt_tokens") or 0)
+    tout = int(usage.get("completion_tokens") or 0)
+    det = usage.get("completion_tokens_details") or {}
+    treas = int(det.get("reasoning_tokens") or 0)
+    return tin, tout, treas
+
+
+def _build_payload(cfg: dict, messages: list, temperature: float, max_tokens: int,
+                   thinking: bool, stream: bool) -> dict:
+    payload = {
+        "model": cfg["model"],
+        "messages": messages,
+        "temperature": temperature,
+        "max_completion_tokens": max_tokens,
+        "stream": stream,
+    }
+    if cfg["provider"] == "groq":
+        payload["reasoning_effort"] = "low" if thinking else "none"
+        payload["reasoning_format"] = "hidden"
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
+    else:
+        payload["reasoning_effort"] = "medium" if thinking else "none"
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
+    return payload
+
+
+def _degrade_payload(payload: dict, err_low: str) -> bool:
+    changed = False
+    if any(k in err_low for k in ("reasoning", "effort")):
+        if payload.pop("reasoning_effort", None) is not None:
+            changed = True
+        if payload.pop("reasoning_format", None) is not None:
+            changed = True
+    if any(k in err_low for k in ("max_completion_tokens",)):
+        if "max_completion_tokens" in payload:
+            payload["max_tokens"] = payload.pop("max_completion_tokens")
+            changed = True
+    if "stream_options" in err_low or "include_usage" in err_low:
+        if payload.pop("stream_options", None) is not None:
+            changed = True
+    if "temperature" in err_low and "unsupported" in err_low:
+        if payload.pop("temperature", None) is not None:
+            changed = True
+    if not changed and any(k in err_low for k in ("unsupported", "unknown", "unrecognized")):
+        for k in ("reasoning_effort", "reasoning_format", "stream_options"):
+            if payload.pop(k, None) is not None:
+                changed = True
+        if "max_completion_tokens" in payload:
+            payload["max_tokens"] = payload.pop("max_completion_tokens")
+            changed = True
+    return changed
 
 
 def _groq_vision_request(system_prompt: str, user_prompt: str, image_base64: str, temperature: float = 0.7) -> dict:
@@ -140,6 +357,7 @@ def _groq_vision_request(system_prompt: str, user_prompt: str, image_base64: str
         "stream": False,
     }
     last_error = "Неизвестная ошибка Groq."
+    started = time.monotonic()
     for attempt in range(3):
         try:
             resp = SESSION.post(GROQ_API_URL, headers=headers, json=payload, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
@@ -154,6 +372,13 @@ def _groq_vision_request(system_prompt: str, user_prompt: str, image_base64: str
                 data = resp.json()
                 content = (data["choices"][0]["message"].get("content") or "").strip()
                 if content:
+                    usage = data.get("usage") or {}
+                    tin, tout, treas = _extract_usage(usage)
+                    est = not usage
+                    if est:
+                        tin = messages_token_estimate(payload["messages"])
+                        tout = estimate_tokens(content)
+                    record_usage("groq", QWEN_MODEL, tin, tout, treas, est)
                     return {"content": content, "error": None}
                 last_error = "Groq вернул пустой ответ."
             except (KeyError, IndexError, ValueError, TypeError):
@@ -172,14 +397,8 @@ def _groq_vision_request(system_prompt: str, user_prompt: str, image_base64: str
             if attempt < 2:
                 time.sleep(_retry_after_seconds(resp, 3 + attempt * 3))
                 continue
-        elif resp.status_code in (401, 403):
-            return {"content": "", "error": last_error + " — проверь ключ GROQ_API_KEY (доступ отклонён)."}
         elif resp.status_code == 400:
-            low = str(msg).lower()
-            if attempt == 0 and ("reasoning" in low or "max_completion_tokens" in low or "unsupported" in low or "unknown" in low):
-                payload.pop("reasoning_effort", None)
-                payload.pop("reasoning_format", None)
-                payload["max_tokens"] = payload.pop("max_completion_tokens", AI_MAX_TOKENS)
+            if attempt == 0 and _degrade_payload(payload, str(msg).lower()):
                 continue
             return {"content": "", "error": last_error}
         elif resp.status_code >= 500:
@@ -288,78 +507,138 @@ async def pollinations_generate(prompt: str) -> dict:
         return await asyncio.to_thread(_pollinations_image_request, prompt)
 
 
-IO_LOCK = threading.RLock()
-PHRASE_LOCK = threading.RLock()
-USER_LOCK = threading.RLock()
-TEMPLATE_LOCK = threading.RLock()
+def _sb_headers(extra: dict | None = None) -> dict:
+    h = {"apikey": SUPABASE_API_KEY, "Authorization": f"Bearer {SUPABASE_API_KEY}", **HTTP_HEADERS}
+    if extra:
+        h.update(extra)
+    return h
 
 
-def load_json(path: str, default):
-    with IO_LOCK:
-        if not os.path.exists(path):
-            return default
+def sb_ensure_bucket() -> bool:
+    if not SUPABASE_ENABLED:
+        return False
+    try:
+        r = SESSION.get(f"{SUPABASE_URL}/storage/v1/bucket/{SUPABASE_BUCKET}",
+                        headers=_sb_headers(), timeout=(10, 30))
+        if r.status_code == 200:
+            return True
+        r = SESSION.post(f"{SUPABASE_URL}/storage/v1/bucket",
+                         headers=_sb_headers({"Content-Type": "application/json"}),
+                         json={"id": SUPABASE_BUCKET, "name": SUPABASE_BUCKET, "public": SUPABASE_PUBLIC},
+                         timeout=(10, 30))
+        return r.status_code in (200, 201) or "exist" in (r.text or "").lower()
+    except requests.exceptions.RequestException:
+        return False
+
+
+def sb_upload_sync(object_path: str, data: bytes, content_type: str) -> str | None:
+    if not SUPABASE_ENABLED or not data or len(data) > SUPABASE_MAX_BYTES:
+        return None
+    object_path = object_path.strip("/")
+    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{quote(object_path, safe='/')}"
+    headers = _sb_headers({"Content-Type": content_type, "x-upsert": "true"})
+    for attempt in range(2):
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, type(default)) else default
-        except Exception:
-            return default
-
-
-def save_json(path: str, data) -> bool:
-    with IO_LOCK:
-        tmp = f"{path}.{os.getpid()}.tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            for attempt in range(3):
-                try:
-                    os.replace(tmp, path)
-                    return True
-                except OSError:
-                    if attempt < 2:
-                        time.sleep(0.5)
-                    else:
-                        shutil.move(tmp, path)
-                        return True
-        except Exception:
+            r = SESSION.post(url, headers=headers, data=data, timeout=(10, 120))
+        except requests.exceptions.RequestException:
+            if attempt == 0:
+                time.sleep(2)
+                continue
+            return None
+        if r.status_code in (200, 201):
+            if SUPABASE_PUBLIC:
+                return f"{SUPABASE_URL}/storage/v1/object/public/{SUPABASE_BUCKET}/{quote(object_path, safe='/')}"
             try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except OSError:
+                s = SESSION.post(
+                    f"{SUPABASE_URL}/storage/v1/object/sign/{SUPABASE_BUCKET}/{quote(object_path, safe='/')}",
+                    headers=_sb_headers({"Content-Type": "application/json"}),
+                    json={"expiresIn": 7 * 24 * 3600}, timeout=(10, 30),
+                )
+                if s.status_code == 200:
+                    signed = s.json().get("signedURL") or ""
+                    if signed.startswith("/"):
+                        return SUPABASE_URL + "/storage/v1" + signed
+                    if signed:
+                        return signed
+            except (requests.exceptions.RequestException, ValueError):
                 pass
-            return False
-    return False
+            return None
+        if r.status_code == 404 and attempt == 0:
+            sb_ensure_bucket()
+            continue
+        return None
+    return None
 
 
-_AI_MEMORY_CACHE: dict = {"ts": 0.0, "data": None}
-_AI_MEMORY_TTL = 3.0
-_AI_MEMORY_CACHE_LOCK = threading.RLock()
+async def sb_upload(object_path: str, data: bytes, content_type: str) -> str | None:
+    if not SUPABASE_ENABLED:
+        return None
+    async with SB_SEM:
+        return await asyncio.to_thread(sb_upload_sync, object_path, data, content_type)
 
 
-def load_ai_memory():
-    now = time.monotonic()
-    with _AI_MEMORY_CACHE_LOCK:
-        if _AI_MEMORY_CACHE["data"] is not None and now - _AI_MEMORY_CACHE["ts"] < _AI_MEMORY_TTL:
-            return _AI_MEMORY_CACHE["data"]
-    data = load_json(AI_MEMORY_FILE, {"likes": [], "dislikes": []})
-    with _AI_MEMORY_CACHE_LOCK:
-        _AI_MEMORY_CACHE["data"] = data
-        _AI_MEMORY_CACHE["ts"] = now
-    return data
+def sb_list_sync(prefix: str) -> list[str]:
+    if not SUPABASE_ENABLED:
+        return []
+    out: list[str] = []
+    offset = 0
+    while True:
+        try:
+            r = SESSION.post(
+                f"{SUPABASE_URL}/storage/v1/object/list/{SUPABASE_BUCKET}",
+                headers=_sb_headers({"Content-Type": "application/json"}),
+                json={"prefix": prefix, "limit": 1000, "offset": offset,
+                      "sortBy": {"column": "name", "order": "asc"}},
+                timeout=(10, 30),
+            )
+        except requests.exceptions.RequestException:
+            break
+        if r.status_code != 200:
+            break
+        try:
+            rows = r.json()
+        except ValueError:
+            break
+        if not isinstance(rows, list) or not rows:
+            break
+        for row in rows:
+            name = row.get("name")
+            if name and row.get("id"):
+                out.append(f"{prefix}/{name}" if prefix else name)
+        if len(rows) < 1000:
+            break
+        offset += 1000
+    return out
 
 
-def save_ai_memory(memory):
-    memory["likes"] = memory.get("likes", [])[-50:]
-    memory["dislikes"] = memory.get("dislikes", [])[-50:]
-    save_json(AI_MEMORY_FILE, memory)
-    with _AI_MEMORY_CACHE_LOCK:
-        _AI_MEMORY_CACHE["data"] = memory
-        _AI_MEMORY_CACHE["ts"] = time.monotonic()
+def sb_download_sync(object_path: str) -> bytes | None:
+    if not SUPABASE_ENABLED:
+        return None
+    try:
+        r = SESSION.get(
+            f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{quote(object_path, safe='/')}",
+            headers=_sb_headers(), timeout=(10, 120),
+        )
+        if r.status_code == 200:
+            return r.content
+    except requests.exceptions.RequestException:
+        pass
+    return None
 
 
+def sb_delete_sync(object_path: str) -> None:
+    if not SUPABASE_ENABLED:
+        return
+    try:
+        SESSION.delete(
+            f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{quote(object_path, safe='/')}",
+            headers=_sb_headers(), timeout=(10, 30),
+        )
+    except requests.exceptions.RequestException:
+        pass
+
+
+_PHRASE_KEYS = ("top", "bottom", "top_removed", "bottom_removed")
 BASE_TOP = [
     "Я: КОД РАБОТАЕТ", "ТЫ ПОСЛЕ ДЕБАГА", "СЕНЬОР СМОТРИТ ТВОЙ КОД",
     "Я: БЫСТРО ПОФИКШУ", "ДЕДЛАЙН ЧЕРЕЗ ЧАС", "ЗАКАЗЧИК МЕНЯЕТ ТЗ",
@@ -379,7 +658,7 @@ BASE_BOTTOM = [
     "НО ДОКУ НИКТО НЕ ЧИТАЕТ", "И ПРОД ЛЁГ", "НО КЛИЕНТ ХОЧЕТ ВЧЕРА",
     "А КОФЕМАШИНА СЛОМАЛАСЬ", "НО ВСТРЕЧА МОГЛА БЫТЬ ПИСЬМОМ",
 ]
-_PHRASE_KEYS = ("top", "bottom", "top_removed", "bottom_removed")
+
 _CUSTOM = load_json(PHRASES_FILE, {k: [] for k in _PHRASE_KEYS})
 if not isinstance(_CUSTOM, dict):
     _CUSTOM = {}
@@ -496,7 +775,7 @@ GROUP_ALLOWED_TEXTS = {
     "🎨 Сгенерировать картинку", "🤖 Нейрофей",
     "⬆️ Добавить верхнюю", "⬇️ Добавить нижнюю",
     "🛠 Админка", "🗑 Удалить шаблон", "🗑 Очистить всё", "🗑 Удалить фразу",
-    "📊 Статистика", "📢 Рассылка",
+    "📊 Статистика", "📢 Рассылка", "⚙️ Настройки Нейрофея",
 } | EXIT_BUTTONS
 
 CAPTION_HELP = (
@@ -530,7 +809,7 @@ PHRASE_KB = ReplyKeyboardMarkup(
 ADMIN_KB = ReplyKeyboardMarkup(
     [
         ["🗑 Удалить шаблон", "🗑 Очистить всё"],
-        ["🗑 Удалить фразу"],
+        ["🗑 Удалить фразу", "⚙️ Настройки Нейрофея"],
         ["📊 Статистика", "📢 Рассылка"],
         ["◀️ Выйти из админки"],
     ],
@@ -627,6 +906,8 @@ def delete_template_file(path: str) -> None:
         except OSError:
             pass
     invalidate_template_cache()
+    if SUPABASE_ENABLED:
+        sb_delete_sync(f"templates/{os.path.basename(path)}")
 
 
 def clear_all_templates() -> int:
@@ -681,8 +962,7 @@ def gen_ram_pop(gen_id: str) -> dict | None:
         return GEN_RAM.pop(gen_id, None)
 
 
-def save_bytes_to_templates(payload: bytes) -> str:
-    name = f"user_gen_{uuid.uuid4().hex[:10]}.jpg"
+def _save_jpeg_to_templates(payload: bytes, name: str) -> str:
     final = os.path.join(USER_TEMPLATES_DIR, name)
     tmp = final + ".tmp"
     with Image.open(BytesIO(payload)) as src_img:
@@ -692,27 +972,21 @@ def save_bytes_to_templates(payload: bytes) -> str:
         img.thumbnail((MAX_MEME_SIZE, MAX_MEME_SIZE), RESAMPLE)
         img.save(tmp, "JPEG", quality=JPEG_QUALITY, optimize=True, progressive=True)
     os.replace(tmp, final)
+    invalidate_template_cache()
+    return final
+
+
+def save_bytes_to_templates(payload: bytes) -> str:
+    final = _save_jpeg_to_templates(payload, f"user_gen_{uuid.uuid4().hex[:10]}.jpg")
     try:
         ensure_preview(final)
     except Exception:
         pass
-    invalidate_template_cache()
     return final
 
 
 def save_upload_sync(payload: bytes, owner_id: int) -> str:
-    name = f"user_{owner_id}_{uuid.uuid4().hex[:10]}.jpg"
-    final = os.path.join(USER_TEMPLATES_DIR, name)
-    tmp = final + ".tmp"
-    with Image.open(BytesIO(payload)) as src:
-        img = ImageOps.exif_transpose(src)
-        img.load()
-        img = normalize_image_mode(img)
-        img.thumbnail((MAX_MEME_SIZE, MAX_MEME_SIZE), RESAMPLE)
-        img.save(tmp, "JPEG", quality=JPEG_QUALITY, optimize=True, progressive=True)
-    os.replace(tmp, final)
-    invalidate_template_cache()
-    return final
+    return _save_jpeg_to_templates(payload, f"user_{owner_id}_{uuid.uuid4().hex[:10]}.jpg")
 
 
 _FONT_CANDIDATES = [
@@ -864,7 +1138,7 @@ def parse_caption(text: str) -> tuple[str, str]:
 
 
 async def send_meme(context, chat_id: int, top: str, bottom: str, forced_path: str | None = None,
-                    reply_to: int | None = None, ai_generated: bool = False, meme_id: str | None = None) -> None:
+                    reply_to: int | None = None) -> None:
     path = forced_path if forced_path and os.path.exists(forced_path) else None
     if not path:
         files = await asyncio.to_thread(list_templates)
@@ -880,23 +1154,15 @@ async def send_meme(context, chat_id: int, top: str, bottom: str, forced_path: s
         await context.bot.send_message(chat_id, "❌ Не удалось создать мем.")
         return
     caption = "\n".join(p for p in (top, bottom) if p)[:1024] or None
-    kb = CAPTION_KB
-    if ai_generated and meme_id:
-        mem = context.bot_data.setdefault("ai_memories", {})
-        mem[meme_id] = {"top": top, "bottom": bottom, "image_path": path}
-        while len(mem) > AI_MEMORIES_CAP:
-            mem.pop(next(iter(mem)))
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("👍 Нормально", callback_data=f"ai_rate:like:{meme_id}"),
-            InlineKeyboardButton("👎 Дизлайк", callback_data=f"ai_rate:dislike:{meme_id}"),
-        ]])
     try:
-        await context.bot.send_photo(chat_id, photo=buf, caption=caption, reply_markup=kb, reply_to_message_id=reply_to)
+        await context.bot.send_photo(chat_id, photo=buf, caption=caption, reply_markup=CAPTION_KB,
+                                     reply_to_message_id=reply_to)
     except RetryAfter as exc:
         await asyncio.sleep(exc.retry_after + 0.5)
         buf.seek(0)
         try:
-            await context.bot.send_photo(chat_id, photo=buf, caption=caption, reply_markup=kb, reply_to_message_id=reply_to)
+            await context.bot.send_photo(chat_id, photo=buf, caption=caption, reply_markup=CAPTION_KB,
+                                         reply_to_message_id=reply_to)
         except TelegramError:
             pass
     except BadRequest:
@@ -1047,6 +1313,45 @@ async def send_phrase_menu(context, chat_id: int) -> None:
     )
 
 
+def neuro_settings_view() -> tuple[str, InlineKeyboardMarkup]:
+    s = settings_snapshot()
+    cfg = provider_config(s)
+    key_ok = bool(cfg["key"])
+    lines = [
+        "⚙️ Настройки Нейрофея",
+        "",
+        f"Модель: {cfg['label']}" + ("" if key_ok else " ⚠️ ключ не задан"),
+        f"Температура: {float(s['temperature']):.2f}",
+        f"Мышление: {'включено 🧠' if s['thinking'] else 'выключено'}",
+        f"Режим агента (файлы): {'включён 📦' if s['agent'] else 'выключен'}",
+        f"Supabase: {'подключён ☁️' if SUPABASE_ENABLED else 'не настроен'}",
+    ]
+    rows = []
+    for key, cfg_m in MODEL_REGISTRY.items():
+        mark = "✅ " if key == s["model"] else ""
+        rows.append([InlineKeyboardButton(mark + cfg_m["label"], callback_data=f"nsmodel:{key}")])
+    rows.append([
+        InlineKeyboardButton("−0.1", callback_data="nstemp:down"),
+        InlineKeyboardButton(f"🌡 {float(s['temperature']):.2f}", callback_data="noop"),
+        InlineKeyboardButton("+0.1", callback_data="nstemp:up"),
+    ])
+    rows.append([InlineKeyboardButton("✍️ Задать температуру числом", callback_data="nstempask")])
+    rows.append([
+        InlineKeyboardButton(
+            "🧠 Мышление: выкл → вкл" if not s["thinking"] else "🧠 Мышление: вкл → выкл",
+            callback_data="nsthink",
+        )
+    ])
+    rows.append([
+        InlineKeyboardButton(
+            "📦 Агент: выкл → вкл" if not s["agent"] else "📦 Агент: вкл → выкл",
+            callback_data="nsagent",
+        )
+    ])
+    rows.append([InlineKeyboardButton("🏠 Главное меню", callback_data="home")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
 async def broadcast_worker(context, admin_chat: int, text: str) -> None:
     users = await asyncio.to_thread(users_snapshot)
     status = await context.bot.send_message(admin_chat, f"📢 Рассылка запущена. Получателей: {len(users)}")
@@ -1188,16 +1493,11 @@ def _extract_meme_lines(content: str) -> tuple[str, str]:
     content = _clean_ai_content(content)
     if not content:
         return "", ""
-    top = ""
-    bottom = ""
     m_top = re.search(r"(?i)(?:верх|top)\s*[:：]\s*(.+?)(?=\s*[/|;]?\s*(?:низ|bottom)\s*[:：]|$)", content, re.DOTALL)
     m_bot = re.search(r"(?i)(?:низ|bottom)\s*[:：]\s*(.+)$", content, re.DOTALL)
-    if m_top:
-        top = m_top.group(1)
-    if m_bot:
-        bottom = m_bot.group(1)
-    if top and bottom:
-        return _strip_meme_label(top.splitlines()[0])[:200], _strip_meme_label(bottom.splitlines()[0])[:200]
+    if m_top and m_bot:
+        return (_strip_meme_label(m_top.group(1).splitlines()[0])[:200],
+                _strip_meme_label(m_bot.group(1).splitlines()[0])[:200])
     lines = []
     for raw_line in content.splitlines():
         line = _strip_meme_label(raw_line)
@@ -1249,9 +1549,6 @@ async def generate_ai_caption(image_path: str) -> dict | None:
         image_path = await asyncio.to_thread(ensure_preview, image_path)
     except Exception:
         pass
-    memory = await asyncio.to_thread(load_ai_memory)
-    likes = [x for x in memory.get("likes", []) if isinstance(x, dict)][-3:]
-    dislikes = [x for x in memory.get("dislikes", []) if isinstance(x, dict)][-3:]
     system_prompt = (
         "Ты — автор коротких подписей для мемов. "
         "Отвечай только на русском языке. "
@@ -1266,16 +1563,6 @@ async def generate_ai_caption(image_path: str) -> dict | None:
         "Придумай надпись для мема по этой картинке. "
         "Верни только две строки в формате ВЕРХ и НИЗ."
     )
-    if likes:
-        user_prompt += "\nХорошие примеры:\n" + "\n".join(
-            f"ВЕРХ: {x.get('top', '')} / НИЗ: {x.get('bottom', '')}"
-            for x in likes if x.get("top") or x.get("bottom")
-        )
-    if dislikes:
-        user_prompt += "\nТак делать не надо:\n" + "\n".join(
-            f"ВЕРХ: {x.get('top', '')} / НИЗ: {x.get('bottom', '')}"
-            for x in dislikes if x.get("top") or x.get("bottom")
-        )
     img_base64 = await asyncio.to_thread(_image_base64, image_path)
     if not img_base64:
         return None
@@ -1308,9 +1595,7 @@ async def generate_ai_caption(image_path: str) -> dict | None:
             continue
         if not has_cyrillic(top + bottom):
             continue
-        if not top or not bottom:
-            continue
-        if top == bottom:
+        if not top or not bottom or top == bottom:
             continue
         return {"top": top, "bottom": bottom}
     if last_error:
@@ -1327,6 +1612,20 @@ NEURO_SYSTEM_PROMPT = (
     "Показывай только готовый ответ, без служебных строк и рассуждений. "
     "Если тебя просят построить таблицу, используй только текстовый формат (разделяй пробелами или табами)."
 )
+
+AGENT_SYSTEM_PROMPT = (
+    "Ты — Нейрофей в режиме агента. Отвечай на русском языке.\n"
+    "Когда пользователь просит презентацию, страницу, код, скрипт, таблицу данных или другой файл — "
+    "создай готовые файлы и верни их СТРОГО в таком формате, каждый файл отдельным блоком:\n"
+    "===FILE: имя_файла.расширение===\n"
+    "полное содержимое файла\n"
+    "===END===\n"
+    "Правила: имена файлов латиницей без пробелов; содержимое полное и рабочее, без сокращений и заглушек; "
+    "HTML-презентации делай одностраничными, со встроенными CSS и JS, без внешних зависимостей; "
+    "вне блоков файлов дай только краткое пояснение (1-3 предложения), без markdown. "
+    "Если файл не нужен — отвечай обычным текстом без блоков."
+)
+
 NEURO_HISTORIES: OrderedDict[int, list] = OrderedDict()
 _NEURO_LOCK = threading.RLock()
 
@@ -1371,7 +1670,6 @@ def clean_response(text: str) -> str:
     text = text.replace("**", "")
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)
-    # Убрал удаление горизонтальных линий, чтобы не ломать таблицы (|---|---|)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -1392,7 +1690,34 @@ def filter_meta(text: str) -> str:
     return "\n".join(kept).strip()
 
 
-def _groq_stream_worker(payload: dict, queue: asyncio.Queue, loop, stop: threading.Event) -> None:
+_FILE_BLOCK_RE = re.compile(r"===FILE:\s*(.+?)\s*===\n(.*?)\n?===END===", re.DOTALL)
+_UNSAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def sanitize_filename(name: str) -> str:
+    name = os.path.basename((name or "").strip().replace("\\", "/"))
+    name = _UNSAFE_NAME_RE.sub("_", name).strip("._")
+    return (name or "file.txt")[:80]
+
+
+def extract_agent_files(text: str) -> tuple[str, list[tuple[str, str]]]:
+    files: list[tuple[str, str]] = []
+
+    def repl(m):
+        fname = sanitize_filename(m.group(1))
+        body = m.group(2)
+        fence = re.match(r"\s*```[a-zA-Z0-9]*\n(.*?)\n?```\s*$", body, re.DOTALL)
+        if fence:
+            body = fence.group(1)
+        files.append((fname, body))
+        return ""
+
+    plain = _FILE_BLOCK_RE.sub(repl, text or "")
+    plain = re.sub(r"\n{3,}", "\n\n", plain).strip()
+    return plain, files
+
+
+def _stream_worker(cfg: dict, payload: dict, queue: asyncio.Queue, loop, stop: threading.Event) -> None:
     def put(item) -> None:
         try:
             loop.call_soon_threadsafe(queue.put_nowait, item)
@@ -1400,15 +1725,17 @@ def _groq_stream_worker(payload: dict, queue: asyncio.Queue, loop, stop: threadi
             pass
 
     headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Authorization": f"Bearer {cfg['key']}",
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
         **HTTP_HEADERS,
     }
     parts: list[str] = []
+    reasoning_chars = 0
+    usage: dict | None = None
     try:
         with SESSION.post(
-            GROQ_API_URL, headers=headers, json=payload, stream=True,
+            cfg["url"], headers=headers, json=payload, stream=True,
             timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
         ) as resp:
             if resp.status_code != 200:
@@ -1441,42 +1768,42 @@ def _groq_stream_worker(payload: dict, queue: asyncio.Queue, loop, stop: threadi
                     msg = err.get("message") if isinstance(err, dict) else str(err)
                     put({"type": "error", "message": str(msg)[:180], "status": 400, "retryable": False})
                     return
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
                 delta = choices[0].get("delta") or {}
+                rp = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                if rp:
+                    reasoning_chars += len(rp)
                 piece = delta.get("content") or ""
                 if piece:
                     parts.append(piece)
                     put({"type": "delta", "text": piece})
-        put({"type": "done", "text": "".join(parts)})
+            put({"type": "done", "text": "".join(parts), "usage": usage, "reasoning_chars": reasoning_chars})
     except requests.exceptions.RequestException as exc:
         put({"type": "error", "message": f"Сеть: {str(exc)[:150]}", "status": 0, "retryable": True})
     except Exception as exc:
         put({"type": "error", "message": str(exc)[:150], "status": 0, "retryable": False})
 
 
-async def groq_stream_chat(messages: list, temperature: float, max_tokens: int, on_delta=None) -> dict:
-    if not GROQ_API_KEY:
-        return {"content": "", "error": "Не задан GROQ_API_KEY."}
-    payload = {
-        "model": QWEN_MODEL,
-        "messages": messages,
-        "temperature": temperature,
-        "max_completion_tokens": max_tokens,
-        "reasoning_effort": "none",
-        "reasoning_format": "hidden",
-        "stream": True,
-    }
+async def llm_stream_chat(cfg: dict, messages: list, temperature: float, max_tokens: int,
+                          thinking: bool, on_delta=None) -> dict:
+    if not cfg["key"]:
+        env = "APILSIN_API_KEY" if cfg["provider"] == "apilsin" else "GROQ_API_KEY"
+        return {"content": "", "error": f"Не задан {env}."}
+    payload = _build_payload(cfg, messages, temperature, max_tokens, thinking, stream=True)
     loop = asyncio.get_running_loop()
-    last_error = "Неизвестная ошибка Groq."
+    last_error = "Неизвестная ошибка провайдера."
     for attempt in range(3):
+        started = time.monotonic()
         queue: asyncio.Queue = asyncio.Queue()
         stop = threading.Event()
-        worker = asyncio.create_task(asyncio.to_thread(_groq_stream_worker, dict(payload), queue, loop, stop))
+        worker = asyncio.create_task(asyncio.to_thread(_stream_worker, cfg, dict(payload), queue, loop, stop))
         acc: list[str] = []
         error_item = None
-        finished = False
+        done_item = None
         while True:
             item = await queue.get()
             kind = item.get("type")
@@ -1491,18 +1818,32 @@ async def groq_stream_chat(messages: list, temperature: float, max_tokens: int, 
                 error_item = item
                 break
             elif kind == "done":
-                finished = True
+                done_item = item
                 break
         stop.set()
         try:
             await asyncio.wait_for(asyncio.shield(worker), timeout=5)
         except Exception:
             pass
-        if finished:
-            text = "".join(acc).strip()
+        elapsed = max(0.001, time.monotonic() - started)
+        if done_item is not None:
+            text = (done_item.get("text") or "".join(acc)).strip()
             if text:
-                return {"content": text, "error": None}
-            last_error = "Groq вернул пустой ответ."
+                usage = done_item.get("usage") or {}
+                tin, tout, treas = _extract_usage(usage)
+                estimated = not usage
+                if estimated:
+                    tin = messages_token_estimate(messages)
+                    tout = estimate_tokens(text) + (done_item.get("reasoning_chars", 0) // 3)
+                if treas and tout < treas:
+                    tout = treas
+                record_usage(cfg["provider"], cfg["model"], tin, tout, treas, estimated)
+                return {
+                    "content": text, "error": None,
+                    "tokens_in": tin, "tokens_out": tout, "tokens_reason": treas,
+                    "estimated": estimated, "elapsed": elapsed,
+                }
+            last_error = "Модель вернула пустой ответ."
             if attempt < 2:
                 await asyncio.sleep(1.5)
                 continue
@@ -1511,12 +1852,12 @@ async def groq_stream_chat(messages: list, temperature: float, max_tokens: int, 
         last_error = str((error_item or {}).get("message") or "сбой стрима")
         low = last_error.lower()
         if status in (401, 403):
-            return {"content": "", "error": last_error + " — проверь GROQ_API_KEY."}
+            env = "APILSIN_API_KEY" if cfg["provider"] == "apilsin" else "GROQ_API_KEY"
+            return {"content": "", "error": last_error + f" — проверь {env}."}
+        if status == 402:
+            return {"content": "", "error": last_error + " — недостаточно средств на балансе Apilsin."}
         if status == 400:
-            if attempt == 0 and any(k in low for k in ("reasoning", "max_completion_tokens", "unsupported", "unknown")):
-                payload.pop("reasoning_effort", None)
-                payload.pop("reasoning_format", None)
-                payload["max_tokens"] = payload.pop("max_completion_tokens", max_tokens)
+            if attempt < 2 and _degrade_payload(payload, low):
                 continue
             return {"content": "", "error": last_error}
         if (error_item or {}).get("retryable") and attempt < 2:
@@ -1528,9 +1869,9 @@ async def groq_stream_chat(messages: list, temperature: float, max_tokens: int, 
 
 async def neuro_image_base64(context, message) -> str | None:
     file_id = None
-    if message.photo:
+    if getattr(message, "photo", None):
         file_id = message.photo[-1].file_id
-    elif message.document and (message.document.mime_type or "").startswith("image/"):
+    elif getattr(message, "document", None) and (message.document.mime_type or "").startswith("image/"):
         file_id = message.document.file_id
     if not file_id:
         return None
@@ -1548,11 +1889,46 @@ async def neuro_image_base64(context, message) -> str | None:
                 img.thumbnail((1024, 1024), RESAMPLE)
                 buf = BytesIO()
                 img.save(buf, "JPEG", quality=85, optimize=True)
-            return base64.b64encode(buf.getvalue()).decode("utf-8")
+                return base64.b64encode(buf.getvalue()).decode("utf-8")
 
         return await asyncio.to_thread(shrink)
     except Exception:
         return None
+
+
+def usage_footer(result: dict, cfg: dict) -> str:
+    tin = int(result.get("tokens_in") or 0)
+    tout = int(result.get("tokens_out") or 0)
+    treas = int(result.get("tokens_reason") or 0)
+    elapsed = float(result.get("elapsed") or 0)
+    tps = tout / elapsed if elapsed > 0 else 0.0
+    mark = "~" if result.get("estimated") else ""
+    reason_part = f", мышл. {treas}" if treas else ""
+    cost = calc_cost_rub(cfg["provider"], cfg["model"], tin, tout)
+    cost_part = f" · {cost:.4f} ₽" if cost is not None else ""
+    return f"{mark}📊 {tin + tout} ток. (вход {tin}{reason_part}, выход {tout}) · {tps:.1f} ток/с{cost_part}"
+
+
+async def deliver_agent_files(context, chat_id: int, files: list[tuple[str, str]]) -> None:
+    for fname, body in files[:8]:
+        data = body.encode("utf-8")
+        if len(data) > SUPABASE_MAX_BYTES:
+            data = data[:SUPABASE_MAX_BYTES]
+        link = None
+        if SUPABASE_ENABLED:
+            link = await sb_upload(f"agent/{chat_id}/{uuid.uuid4().hex[:8]}_{fname}", data, "application/octet-stream")
+        caption = f"📦 {fname}" + (f"\n☁️ {link}" if link else "")
+        bio = BytesIO(data)
+        bio.name = fname
+        try:
+            await context.bot.send_document(chat_id, document=bio, caption=caption[:1024])
+        except TelegramError:
+            try:
+                await context.bot.send_message(chat_id, f"❌ Не удалось отправить файл {fname}.")
+            except TelegramError:
+                pass
+        finally:
+            bio.close()
 
 
 async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
@@ -1561,7 +1937,10 @@ async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
         return
     ud["neuro_busy"] = True
     try:
-        user_text = (message.text or message.caption or "").strip()[:NEURO_INPUT_LIMIT]
+        settings = settings_snapshot()
+        cfg = provider_config(settings)
+        agent_mode = bool(settings.get("agent"))
+        user_text = ((getattr(message, "text", None) or getattr(message, "caption", None) or "").strip())[:NEURO_INPUT_LIMIT]
         image_b64 = await neuro_image_base64(context, message)
         if not user_text and not image_b64:
             await message.reply_text("✍️ Пришли текст или фото с вопросом.", reply_markup=NEURO_KB)
@@ -1575,15 +1954,21 @@ async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
             ]
         else:
             user_content = display_text
-        messages = [{"role": "system", "content": NEURO_SYSTEM_PROMPT}] + snapshot + [
+        system_prompt = AGENT_SYSTEM_PROMPT if agent_mode else NEURO_SYSTEM_PROMPT
+        messages = [{"role": "system", "content": system_prompt}] + snapshot + [
             {"role": "user", "content": user_content}
         ]
-        status = await message.reply_text("🤖 Нейрофей думает…")
+        max_tokens = AGENT_MAX_TOKENS if agent_mode else NEURO_MAX_TOKENS
+        status = await message.reply_text("🤖 Нейрофей думает…" + (" 📦 (агент)" if agent_mode else ""))
         state = {"last_edit": 0.0, "last_len": 0}
 
         async def on_delta(text: str) -> None:
             now = time.monotonic()
             shown = clean_response(text)
+            if agent_mode:
+                shown = re.sub(r"===FILE:.*", "", shown, flags=re.DOTALL).strip()
+                if not shown:
+                    shown = "📦 Готовлю файлы…"
             if not shown or len(shown) < 40:
                 return
             if now - state["last_edit"] < STREAM_EDIT_INTERVAL:
@@ -1600,22 +1985,31 @@ async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
                 pass
 
         async with AI_SEM:
-            result = await groq_stream_chat(messages, NEURO_TEMPERATURE, NEURO_MAX_TOKENS, on_delta=on_delta)
-        reply = filter_meta(clean_response(result.get("content") or ""))
-        
-        # ЗАЩИТА ОТ ПЕТЛИ: Если ответ реально пустой — выдаем ошибку.
-        # (Убрали проверку len < 50, теперь короткие ответы "Да" или "4" проходят нормально)
-        if not reply:
+            result = await llm_stream_chat(
+                cfg, messages, float(settings["temperature"]), max_tokens,
+                bool(settings["thinking"]), on_delta=on_delta,
+            )
+        raw_reply = result.get("content") or ""
+        agent_files: list[tuple[str, str]] = []
+        if agent_mode and raw_reply:
+            raw_reply, agent_files = extract_agent_files(raw_reply)
+        reply = filter_meta(clean_response(raw_reply))
+        if not reply and not agent_files:
             reason = result.get("error") or "модель не вернула ответ"
             try:
                 await status.edit_text(f"❌ Нейрофей не ответил.\nПричина: {reason}\nПопробуй очистить контекст (🧹).")
             except TelegramError:
                 pass
             return
-            
+        footer = usage_footer(result, cfg)
         neuro_append(chat_id, "user", display_text)
-        neuro_append(chat_id, "assistant", reply)
-        chunks = [reply[i:i + 3900] for i in range(0, len(reply), 3900)]
+        hist_reply = reply or ""
+        if agent_files:
+            hist_reply += "\n[Файлы: " + ", ".join(f[0] for f in agent_files) + "]"
+        neuro_append(chat_id, "assistant", hist_reply.strip())
+        body = reply or ("📦 Файлы готовы:" if agent_files else "")
+        full = (body + "\n\n" + footer).strip()
+        chunks = [full[i:i + 3900] for i in range(0, len(full), 3900)]
         delivered = False
         try:
             await status.edit_text(chunks[0])
@@ -1635,6 +2029,8 @@ async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
                 await context.bot.send_message(chat_id, extra)
             except TelegramError:
                 pass
+        if agent_files:
+            await deliver_agent_files(context, chat_id, agent_files)
     finally:
         ud.pop("neuro_busy", None)
 
@@ -1648,7 +2044,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.clear()
         await track_user(update.effective_user.id)
         await update.effective_message.reply_text(
-            "👋 Привет! Я Memofey v9.4\n"
+            "👋 Привет! Я Memofey v10.0\n"
             "🎭 Шаблоны — случайная картинка из твоей коллекции\n"
             "🖼 Выбрать шаблон — выбор вручную\n"
             "📸 Загрузить — сделать из фото шаблон\n"
@@ -1727,13 +2123,10 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _process_upload_batch(context, chat_id: int, user_id: int, messages: list) -> None:
-    """Фоновая обработка пачки фото (от 1 до 20)."""
     try:
         status = await context.bot.send_message(chat_id, f"⏳ Обрабатываю {len(messages)} фото…")
-    except Exception as e:
-        print("Status error:", e)
+    except TelegramError:
         status = None
-
     saved = 0
     for msg in messages:
         try:
@@ -1745,27 +2138,27 @@ async def _process_upload_batch(context, chat_id: int, user_id: int, messages: l
             path = await asyncio.to_thread(save_upload_sync, raw, user_id)
             await asyncio.to_thread(ensure_preview, path)
             saved += 1
-        except Exception as e:
-            print("Upload item error:", e)
+            if SUPABASE_ENABLED and SUPABASE_AUTO_UPLOAD:
+                data = await asyncio.to_thread(read_bytes, path)
+                if data:
+                    spawn_background(context, sb_upload(f"templates/{os.path.basename(path)}", data, "image/jpeg"))
+        except Exception:
             continue
-
-    # Принудительно сбрасываем ожидание загрузки только когда всё закончили
     context.user_data["flow"] = None
-
     if status:
         try:
             if saved > 0:
                 await status.edit_text(
-                    f"✅ Сохранено шаблонов: {saved}.\nДоступны в «🎭 Шаблоны» и «🖼 Выбрать шаблон».",
-                    reply_markup=main_kb(user_id)
+                    f"✅ Сохранено шаблонов: {saved}.\nДоступны в «🎭 Шаблоны» и «🖼 Выбрать шаблон»."
+                    + ("\n☁️ Копии отправляются в Supabase." if SUPABASE_ENABLED and SUPABASE_AUTO_UPLOAD else ""),
+                    reply_markup=main_kb(user_id),
                 )
             else:
                 await status.edit_text("❌ Не удалось сохранить ни одного фото.", reply_markup=main_kb(user_id))
-        except Exception as e:
-            print("Edit status error:", e)
+        except TelegramError:
             try:
                 await context.bot.send_message(chat_id, f"✅ Сохранено шаблонов: {saved}.", reply_markup=main_kb(user_id))
-            except:
+            except TelegramError:
                 pass
 
 
@@ -1794,11 +2187,7 @@ async def ai_generate(context, chat_id: int, ud, message) -> None:
         await status.delete()
     except TelegramError:
         pass
-    meme_id = uuid.uuid4().hex
-    await send_meme(
-        context, chat_id, result["top"], result["bottom"], path,
-        message.message_id, ai_generated=True, meme_id=meme_id,
-    )
+    await send_meme(context, chat_id, result["top"], result["bottom"], path, message.message_id)
 
 
 async def generate_picture(context, chat_id: int, ud, message, prompt: str, _busy_held: bool = False) -> None:
@@ -1850,6 +2239,49 @@ async def generate_picture(context, chat_id: int, ud, message, prompt: str, _bus
         ud.pop("gen_busy", None)
 
 
+def build_stats_text(templates_count: int, users_count: int) -> str:
+    lines = [
+        "📊 Статистика",
+        f"🖼 Шаблонов: {templates_count}",
+        f"⬆️ Верхних фраз: {len(get_phrases('top'))}",
+        f"⬇️ Нижних фраз: {len(get_phrases('bottom'))}",
+        f"👥 Пользователей: {users_count}",
+        f"☁️ Supabase: {'подключён (бакет ' + SUPABASE_BUCKET + ')' if SUPABASE_ENABLED else 'не настроен'}",
+        "",
+        "🧠 Расход токенов по моделям:",
+    ]
+    usage = usage_snapshot()
+    if not usage:
+        lines.append("Пока нет запросов к моделям.")
+        return "\n".join(lines)
+    total_cost = 0.0
+    total_tokens = 0
+    have_unknown_price = False
+    for key, row in sorted(usage.items(), key=lambda kv: -(kv[1]["in"] + kv[1]["out"])):
+        provider, _, model = key.partition(":")
+        tin, tout, treas = row["in"], row["out"], row["reason"]
+        total_tokens += tin + tout
+        cost = calc_cost_rub(provider, model, tin, tout)
+        if cost is None:
+            have_unknown_price = True
+            cost_str = "цена не задана"
+        else:
+            total_cost += cost
+            cost_str = f"{cost:.4f} ₽"
+        reason_part = f", мышл. {treas}" if treas else ""
+        est_part = f" (оценок: {row['est']})" if row.get("est") else ""
+        lines.append(
+            f"• {model} [{provider}]\n"
+            f"  запросов {row['req']}{est_part} · вход {tin}{reason_part} · выход {tout}\n"
+            f"  всего {tin + tout} ток. · {cost_str}"
+        )
+    lines.append("")
+    lines.append(f"Σ Токенов: {total_tokens} · Стоимость: {total_cost:.4f} ₽")
+    if have_unknown_price:
+        lines.append("Для моделей без цены задай NEURO_PRICES_JSON (₽ за 1M [вход, выход]).")
+    return "\n".join(lines)[:3900]
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
@@ -1863,62 +2295,61 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         ud = context.user_data
         flow = ud.get("flow")
 
-        # Ответы админа в поддержку
         if is_admin(user.id) and message.reply_to_message:
             target = ADMIN_REPLY_MAP.get(message.reply_to_message.message_id)
             if target:
                 await answer_support(context, message, target)
                 return
 
-        # Обработка фото
         if message.photo or (message.document and (message.document.mime_type or "").startswith("image/")):
             if flow == "wait_upload":
                 await track_user(user.id)
                 user_id = user.id
-                
                 if user_id not in UPLOAD_BUFFERS:
                     UPLOAD_BUFFERS[user_id] = []
                 UPLOAD_BUFFERS[user_id].append(message)
-                
                 if user_id in UPLOAD_TIMERS:
                     UPLOAD_TIMERS[user_id].cancel()
-                    
+
                 async def process_later():
                     await asyncio.sleep(1.5)
                     msgs = UPLOAD_BUFFERS.pop(user_id, [])
                     UPLOAD_TIMERS.pop(user_id, None)
                     if msgs:
                         await _process_upload_batch(context, chat.id, user_id, msgs)
-                        
+
                 UPLOAD_TIMERS[user_id] = asyncio.create_task(process_later())
                 return
             elif flow == "neuro":
                 await track_user(user.id)
                 await neuro_answer(context, chat.id, ud, message)
-            return
+                return
 
         text = (message.text or "").strip()
         if not text:
             if flow == "wait_upload":
                 await message.reply_text("📸 Пришли именно фото.", reply_markup=UPLOAD_KB)
             return
-
         if not is_private and flow is None and text not in GROUP_ALLOWED_TEXTS:
             return
-        
         await track_user(user.id)
 
-        # Кнопки, которые всегда имеют приоритет над любым flow
         if text in EXIT_BUTTONS:
             ud.clear()
             await message.reply_text("🏠 Главное меню:", reply_markup=main_kb(user.id))
             return
-            
+
         if text == "🛠 Админка" and is_admin(user.id):
             ud["flow"] = "admin"
             await message.reply_text("🛠 Админ-панель:", reply_markup=ADMIN_KB)
             return
-            
+
+        if text == "⚙️ Настройки Нейрофея" and is_admin(user.id):
+            ud["flow"] = "admin"
+            txt, kb = neuro_settings_view()
+            await message.reply_text(txt, reply_markup=kb)
+            return
+
         if text == "📸 Загрузить":
             ud["flow"] = "wait_upload"
             await message.reply_text(
@@ -1927,7 +2358,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
             return
 
-        # Обработка состояний (flow)
         if flow == "wait_upload":
             await message.reply_text("📸 Пришли именно фото.", reply_markup=UPLOAD_KB)
             return
@@ -1940,6 +2370,18 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 await message.reply_text("🧹 Контекст очищен. Задавай новый вопрос.", reply_markup=NEURO_KB)
                 return
             await neuro_answer(context, chat.id, ud, message)
+            return
+        if flow == "wait_temp" and is_admin(user.id):
+            try:
+                value = float(text.replace(",", "."))
+            except ValueError:
+                await message.reply_text("⚠️ Пришли число от 0 до 2, например 0.7.")
+                return
+            value = max(0.0, min(2.0, value))
+            settings_update(temperature=round(value, 2))
+            ud["flow"] = "admin"
+            txt, kb = neuro_settings_view()
+            await message.reply_text(txt, reply_markup=kb)
             return
         if flow == "wait_gen_prompt":
             if len(text) > GEN_PROMPT_MAX_LEN:
@@ -1954,10 +2396,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             ud["gen_busy"] = True
             ud["last_gen_prompt"] = text
             ud["flow"] = None
-            spawn_background(
-                context,
-                generate_picture(context, chat.id, ud, message, text, _busy_held=True),
-            )
+            spawn_background(context, generate_picture(context, chat.id, ud, message, text, _busy_held=True))
             return
         if flow in {"wait_top", "wait_bottom"}:
             if text in {"⬆️ Добавить верхнюю", "⬇️ Добавить нижнюю"}:
@@ -1988,7 +2427,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             ud["flow"] = "caption"
             return
 
-        # Обычные кнопки меню
         if text == "🎲 Случайная надпись":
             await random_meme(context, chat.id, ud.get("chosen_template"))
             return
@@ -2024,8 +2462,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         if text == "🤖 Нейрофей":
             ud["flow"] = "neuro"
+            s = settings_snapshot()
+            cfg = provider_config(s)
+            extras = []
+            if s["thinking"]:
+                extras.append("мышление 🧠")
+            if s["agent"]:
+                extras.append("агент 📦")
+            extras_str = (" · " + ", ".join(extras)) if extras else ""
             await message.reply_text(
-                f"🤖 Нейрофей на связи ({QWEN_MODEL}).\n"
+                f"🤖 Нейрофей на связи ({cfg['label']}{extras_str}).\n"
                 "Пиши вопрос или пришли фото — отвечаю потоком, по мере генерации.\n"
                 "🧹 Очистить контекст — начать разговор заново.\n"
                 "Выход: «◀️ Выйти из Нейрофея».",
@@ -2053,12 +2499,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await message.reply_text("⬇️ Пришли НИЖНЮЮ фразу:", reply_markup=PHRASE_KB)
             return
 
-        # Проверка на админа перед админскими кнопками
         if not is_admin(user.id):
             if is_private:
                 await message.reply_text("ℹ️ Используй кнопки меню или /start.", reply_markup=main_kb(user.id))
             return
-            
+
         if text == "🗑 Удалить шаблон":
             ud["flow"] = "admin_delete"
             await show_template_page(context, chat.id, "del", 0)
@@ -2072,14 +2517,12 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await send_phrase_menu(context, chat.id)
             return
         if text == "📊 Статистика":
-            await message.reply_text(
-                "📊 Статистика\n"
-                f"🖼 Шаблонов: {len(await asyncio.to_thread(list_templates))}\n"
-                f"⬆️ Верхних фраз: {len(get_phrases('top'))}\n"
-                f"⬇️ Нижних фраз: {len(get_phrases('bottom'))}\n"
-                f"👥 Пользователей: {len(await asyncio.to_thread(users_snapshot))}",
-                reply_markup=ADMIN_KB,
+            stats = build_stats_text(
+                len(await asyncio.to_thread(list_templates)),
+                len(await asyncio.to_thread(users_snapshot)),
             )
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("♻️ Сбросить счётчики токенов", callback_data="usagereset")]])
+            await message.reply_text(stats, reply_markup=kb)
             return
         if text == "📢 Рассылка":
             ud["flow"] = "wait_broadcast"
@@ -2105,21 +2548,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     cmd = parts[0]
     ud = context.user_data
 
-    if cmd == "ai_rate" and len(parts) == 3:
-        rating, meme_id = parts[1], parts[2]
-        ai_data = context.bot_data.get("ai_memories", {}).pop(meme_id, None)
-        if not ai_data:
-            await q.answer("Этот мем уже оценён.")
-            return
-        memory = await asyncio.to_thread(load_ai_memory)
-        key = "likes" if rating == "like" else "dislikes"
-        memory.setdefault(key, []).append({"top": ai_data["top"], "bottom": ai_data["bottom"]})
-        await asyncio.to_thread(save_ai_memory, memory)
+    if cmd == "ai_rate":
         try:
             await q.edit_message_reply_markup(reply_markup=None)
         except TelegramError:
             pass
-        await q.answer("🧠 Нейросеть запомнила твою оценку!")
+        await q.answer("Оценка надписей отключена.")
         return
 
     if cmd in {"genadd", "gendel", "genagain"} and len(parts) == 2:
@@ -2134,10 +2568,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await q.answer("Картинка уже обработана.", show_alert=True)
                 return
             try:
-                await asyncio.to_thread(save_bytes_to_templates, item["data"])
+                path = await asyncio.to_thread(save_bytes_to_templates, item["data"])
             except Exception:
                 await q.answer("Не удалось сохранить файл. Попробуй ещё раз.", show_alert=True)
                 return
+            if SUPABASE_ENABLED and SUPABASE_AUTO_UPLOAD:
+                data = await asyncio.to_thread(read_bytes, path)
+                if data:
+                    spawn_background(context, sb_upload(f"templates/{os.path.basename(path)}", data, "image/jpeg"))
             try:
                 await q.edit_message_reply_markup(reply_markup=None)
             except TelegramError:
@@ -2168,24 +2606,46 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             ud["last_gen_prompt"] = prompt
             ud["gen_busy"] = True
             await q.answer("🔁 Рисую новый вариант…")
-            spawn_background(
-                context,
-                generate_picture(context, chat_id, ud, q.message, prompt, _busy_held=True),
-            )
+            spawn_background(context, generate_picture(context, chat_id, ud, q.message, prompt, _busy_held=True))
             return
 
     if cmd == "noop":
         await q.answer()
         return
 
-    admin_cmds = {"del", "delnav", "delcancel", "ph", "phnav", "phdel", "phmenu", "clearall"}
+    admin_cmds = {"del", "delnav", "delcancel", "ph", "phnav", "phdel", "phmenu", "clearall",
+                  "nsmodel", "nstemp", "nstempask", "nsthink", "nsagent", "usagereset"}
     if cmd in admin_cmds and not is_admin(user_id):
         await q.answer("Нет доступа.", show_alert=True)
         return
-    await q.answer()
 
+    await q.answer()
     async with chat_lock(context, chat_id):
         try:
+            if cmd in {"nsmodel", "nstemp", "nstempask", "nsthink", "nsagent"}:
+                s = settings_snapshot()
+                if cmd == "nsmodel" and len(parts) == 2 and parts[1] in MODEL_REGISTRY:
+                    settings_update(model=parts[1])
+                elif cmd == "nstemp" and len(parts) == 2:
+                    delta = 0.1 if parts[1] == "up" else -0.1
+                    settings_update(temperature=round(max(0.0, min(2.0, float(s["temperature"]) + delta)), 2))
+                elif cmd == "nstempask":
+                    ud["flow"] = "wait_temp"
+                    await finish_callback(q, context, "🌡 Пришли число температуры от 0 до 2 (например 0.7).")
+                    return
+                elif cmd == "nsthink":
+                    settings_update(thinking=not s["thinking"])
+                elif cmd == "nsagent":
+                    settings_update(agent=not s["agent"])
+                txt, kb = neuro_settings_view()
+                await finish_callback(q, context, txt, kb)
+                return
+
+            if cmd == "usagereset":
+                ud["pending"] = {"type": "usagereset"}
+                await finish_callback(q, context, "♻️ Обнулить все счётчики токенов и стоимости?", CONFIRM_KB)
+                return
+
             if cmd in {"pick", "del"} and len(parts) == 3:
                 mode = "pick" if cmd == "pick" else "del"
                 page, offset = int(parts[1]), int(parts[2])
@@ -2208,16 +2668,19 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     ud["pending"] = {"type": "template", "path": path, "number": index + 1}
                     await finish_callback(q, context, f"🗑 Удалить шаблон №{index + 1}?", CONFIRM_KB)
                 return
+
             if cmd in {"picknav", "delnav"} and len(parts) == 2:
                 mode = "pick" if cmd == "picknav" else "del"
                 await show_template_page(context, chat_id, mode, int(parts[1]), q.message.message_id)
                 return
+
             if cmd in {"pickcancel", "delcancel"}:
                 ud.pop("chosen_template", None)
                 ud["flow"] = None
                 await safe_delete(context, chat_id, q.message.message_id)
                 await go_home(context, chat_id, user_id)
                 return
+
             if cmd == "phmenu":
                 await safe_delete(context, chat_id, q.message.message_id)
                 await send_phrase_menu(context, chat_id)
@@ -2276,6 +2739,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 elif kind_action == "broadcast":
                     spawn_background(context, broadcast_worker(context, chat_id, pending["text"]))
                     await finish_callback(q, context, "📢 Рассылка запущена в фоне.")
+                elif kind_action == "usagereset":
+                    await asyncio.to_thread(usage_reset)
+                    await finish_callback(q, context, "♻️ Счётчики токенов обнулены.")
                 else:
                     await finish_callback(q, context, "⚠️ Неизвестное действие.")
                 return
@@ -2313,7 +2779,41 @@ def prepare_environment() -> None:
     remove_old_logs()
 
 
+def restore_templates_from_supabase() -> int:
+    if not (SUPABASE_ENABLED and SUPABASE_RESTORE):
+        return 0
+    if list_templates():
+        return 0
+    if not sb_ensure_bucket():
+        return 0
+    objects = sb_list_sync("templates")
+    restored = 0
+    for obj in objects:
+        name = os.path.basename(obj)
+        if not name.lower().endswith((".jpg", ".jpeg", ".png")):
+            continue
+        data = sb_download_sync(obj)
+        if not data:
+            continue
+        try:
+            final = os.path.join(USER_TEMPLATES_DIR, name)
+            with open(final, "wb") as f:
+                f.write(data)
+            ensure_preview(final)
+            restored += 1
+        except Exception:
+            continue
+    invalidate_template_cache()
+    return restored
+
+
 async def warmup_caches() -> None:
+    try:
+        restored = await asyncio.to_thread(restore_templates_from_supabase)
+        if restored:
+            print(f"☁️ Восстановлено шаблонов из Supabase: {restored}", flush=True)
+    except Exception:
+        pass
     try:
         files = await asyncio.to_thread(list_templates)
     except Exception:
@@ -2346,12 +2846,10 @@ async def start_health_server() -> None:
         return
     from aiohttp import web
     app = web.Application()
-    
     app.router.add_get("/", health_handler)
     app.router.add_get("/health", health_handler)
     app.router.add_get("/ping", health_handler)
     app.router.add_route("*", "/{tail:.*}", health_handler)
-    
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=1.0)
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=port, reuse_address=True)
@@ -2383,21 +2881,16 @@ def build_memo_app() -> Application:
 
 async def run_all() -> None:
     await asyncio.to_thread(prepare_environment)
-    
     print("⏳ Открываю порт для Render...", flush=True)
     await start_health_server()
-    print("✅ Порт открыт! (Render больше не будет ругаться)", flush=True)
-    
+    print("✅ Порт открыт!", flush=True)
     await warmup_caches()
-    
     global MEMO_TOKEN
     if not MEMO_TOKEN or len(MEMO_TOKEN) < 20:
         print("❌ КРИТИЧЕСКАЯ ОШИБКА: токен не задан или слишком короткий!", flush=True)
         print("👉 Проверь переменную BOT_TOKEN в Render (Settings -> Environment Variables).", flush=True)
-        print("⚠️ Сервер работает, но бот не отвечает. Исправь токен и сделай редеплой.", flush=True)
         await asyncio.Event().wait()
         return
-        
     apps = [build_memo_app()]
     initialized: list[Application] = []
     try:
@@ -2414,14 +2907,14 @@ async def run_all() -> None:
         ])
         for app in apps:
             await app.start()
-            await app.updater.start_polling(
-                drop_pending_updates=True,
-                allowed_updates=Update.ALL_TYPES,
-            )
+            await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+        s = settings_snapshot()
         print(
-            f"✅ Мемофей v9.4 запущен. Модель: {QWEN_MODEL}. "
+            f"✅ Мемофей v10.0 запущен. Нейрофей: {provider_config(s)['label']}. "
+            f"Apilsin: {'ключ задан' if APILSIN_API_KEY else 'ключа нет'}. "
+            f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}. "
             f"AI_CONCURRENCY={AI_CONCURRENCY}. Остановка — Ctrl+C.",
-            flush=True
+            flush=True,
         )
         await asyncio.Event().wait()
     finally:
@@ -2445,16 +2938,12 @@ async def run_all() -> None:
 
 def main() -> None:
     global MEMO_TOKEN
-
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
-
     raw_bot = os.getenv("BOT_TOKEN")
     raw_memo = os.getenv("MEMO_TOKEN")
-    
     token = ""
     src = "default-in-code"
-
     if raw_bot is not None:
         token = raw_bot.strip().strip('"\'')
         src = "env BOT_TOKEN"
@@ -2464,16 +2953,13 @@ def main() -> None:
     elif MEMO_TOKEN:
         token = MEMO_TOKEN.strip().strip('"\'')
         src = "default-in-code"
-
     print("=" * 60, flush=True)
     print(f"🔑 Источник токена: {src}", flush=True)
     print(f"🔑 Длина токена: {len(token)}", flush=True)
     if token:
         print(f"🔑 Превью токена: {token[:6]}…{token[-4:]}", flush=True)
     print("=" * 60, flush=True)
-
     MEMO_TOKEN = token
-
     while True:
         try:
             asyncio.run(run_all())
