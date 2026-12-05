@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v10.1: мемы + Нейрофей (Groq/Apilsin), агент-файлы, поиск Tavily, Supabase Storage, учёт токенов."""
+"""Memofey v10.1: мемы + Нейрофей (Groq/Apilsin), агент-файлы, поиск Tavily, Supabase Storage, учёт токенов. Несколько админов."""
 from __future__ import annotations
 
 import asyncio
@@ -39,7 +39,20 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MEMO_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 APILSIN_API_KEY = os.getenv("APILSIN_API_KEY", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "5877375975") or "5877375975")
+
+
+def _parse_admin_ids() -> set[int]:
+    raw = os.getenv("ADMIN_IDS") or os.getenv("ADMIN_ID") or "5877375975"
+    ids: set[int] = set()
+    for part in re.split(r"[,\s;]+", raw):
+        part = part.strip()
+        if part.lstrip("-").isdigit():
+            ids.add(int(part))
+    return ids or {5877375975}
+
+
+ADMIN_IDS: set[int] = _parse_admin_ids()
+ADMIN_ID = min(ADMIN_IDS)
 
 DATA_DIR = os.getenv("MEMOFEY_DIR", BASE_DIR).strip() or BASE_DIR
 USER_TEMPLATES_DIR = os.path.join(DATA_DIR, "user_templates")
@@ -862,7 +875,7 @@ def main_kb(user_id: int) -> ReplyKeyboardMarkup:
         ["✍️ Добавить фразу", "🤖 Нейрофей"],
         ["🆘 Техподдержка"],
     ]
-    if user_id == ADMIN_ID:
+    if is_admin(user_id):
         rows.append(["🛠 Админка"])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
@@ -1257,16 +1270,22 @@ def map_reply(message_id: int, chat_id: int) -> None:
 
 
 async def forward_to_admin(context, message, user) -> None:
-    try:
-        sent = await message.copy(chat_id=ADMIN_ID)
-        map_reply(sent.message_id, message.chat.id)
-        note = await context.bot.send_message(
-            ADMIN_ID,
-            f"⬆️ От: {user.full_name} (id: {user.id})\n💬 Ответь РЕПЛАЕМ на пересланное сообщение.",
-        )
-        map_reply(note.message_id, message.chat.id)
+    delivered = False
+    for admin_id in sorted(ADMIN_IDS):
+        try:
+            sent = await message.copy(chat_id=admin_id)
+            map_reply(sent.message_id, message.chat.id)
+            note = await context.bot.send_message(
+                admin_id,
+                f"⬆️ От: {user.full_name} (id: {user.id})\n💬 Ответь РЕПЛАЕМ на пересланное сообщение.",
+            )
+            map_reply(note.message_id, message.chat.id)
+            delivered = True
+        except TelegramError:
+            continue
+    if delivered:
         await message.reply_text("✅ Отправлено. Жди ответ здесь.", reply_markup=SUPPORT_KB)
-    except Exception:
+    else:
         await message.reply_text("❌ Не удалось связаться с админом.", reply_markup=SUPPORT_KB)
 
 
@@ -1394,6 +1413,7 @@ def neuro_settings_view() -> tuple[str, InlineKeyboardMarkup]:
         f"Режим агента (файлы): {'включён 📦' if s['agent'] else 'выключен'}",
         f"Поиск Tavily: {'включён 🌐' if s['search'] else 'выключен'}" + ("" if TAVILY_API_KEY else " ⚠️ ключ не задан"),
         f"Supabase: {'подключён ☁️' if SUPABASE_ENABLED else 'не настроен'}",
+        f"Админов: {len(ADMIN_IDS)}",
     ]
     rows = []
     for key, cfg_m in MODEL_REGISTRY.items():
@@ -1514,7 +1534,7 @@ def chat_lock(context, chat_id: int) -> asyncio.Lock:
 
 
 def is_admin(user_id: int) -> bool:
-    return user_id == ADMIN_ID
+    return user_id in ADMIN_IDS
 
 
 async def safe_delete(context, chat_id: int, message_id: int | None) -> None:
@@ -2535,6 +2555,7 @@ def build_stats_text(templates_count: int, users_count: int) -> str:
         f"⬆️ Верхних фраз: {len(get_phrases('top'))}",
         f"⬇️ Нижних фраз: {len(get_phrases('bottom'))}",
         f"👥 Пользователей: {users_count}",
+        f"👮 Админов: {len(ADMIN_IDS)}",
         f"☁️ Supabase: {'подключён (бакет ' + SUPABASE_BUCKET + ')' if SUPABASE_ENABLED else 'не настроен'}",
         f"🌐 Tavily: {'ключ задан' if TAVILY_API_KEY else 'ключ не задан'}",
         "",
@@ -2772,10 +2793,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         if text == "🆘 Техподдержка":
             ud["flow"] = "support"
-            try:
-                await context.bot.send_message(ADMIN_ID, f"🆘 {user.full_name} (id: {user.id}) открыл обращение.")
-            except TelegramError:
-                pass
+            for admin_id in sorted(ADMIN_IDS):
+                try:
+                    await context.bot.send_message(admin_id, f"🆘 {user.full_name} (id: {user.id}) открыл обращение.")
+                except TelegramError:
+                    continue
             await message.reply_text("🛠 Режим поддержки. Пиши вопрос — он уйдёт админу.", reply_markup=SUPPORT_KB)
             return
         if text == "✍️ Добавить фразу":
@@ -3210,6 +3232,7 @@ async def run_all() -> None:
         s = settings_snapshot()
         print(
             f"✅ Мемофей v10.1 запущен. Нейрофей: {provider_config(s)['label']}. "
+            f"Админов: {len(ADMIN_IDS)} ({', '.join(str(i) for i in sorted(ADMIN_IDS))}). "
             f"Apilsin: {'ключ задан' if APILSIN_API_KEY else 'ключа нет'}. "
             f"Tavily: {'ключ задан' if TAVILY_API_KEY else 'ключа нет'}. "
             f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}. "
