@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v10.2: Персональные настройки, иерархия админов, управление правами."""
+"""Memofey v10.3: Персональные настройки в Нейрофее, управление админами в Админке."""
 from __future__ import annotations
 import asyncio
 import base64
@@ -158,7 +158,7 @@ SEARCH_SYSTEM_SUFFIX = (
 )
 
 RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.2"}
+HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.3"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
 
@@ -885,6 +885,7 @@ GROUP_ALLOWED_TEXTS = {
     "⬆️ Добавить верхнюю", "⬇️ Добавить нижнюю",
     "🛠 Админка", "🗑 Удалить шаблон", "🗑 Очистить всё", "🗑 Удалить фразу",
     "📊 Статистика", "📢 Рассылка", "⚙️ Настройки",
+    "➕ Назначить админа", "➖ Снять админа",
 } | EXIT_BUTTONS
 
 CAPTION_HELP = (
@@ -913,10 +914,11 @@ CAPTION_KB = ReplyKeyboardMarkup(
 PHRASE_KB = ReplyKeyboardMarkup(
     [["⬆️ Добавить верхнюю", "⬇️ Добавить нижнюю"], ["◀️ Назад"]], resize_keyboard=True
 )
-ADMIN_KB = ReplyKeyboardMarkup(
+ADMIN_SUPER_KB = ReplyKeyboardMarkup(
     [
         ["🗑 Удалить шаблон", "🗑 Очистить всё"],
-        ["🗑 Удалить фразу", "⚙️ Настройки"],
+        ["🗑 Удалить фразу"],
+        ["➕ Назначить админа", "➖ Снять админа"],
         ["📊 Статистика", "📢 Рассылка"],
         ["◀️ Выйти из админки"],
     ],
@@ -924,7 +926,6 @@ ADMIN_KB = ReplyKeyboardMarkup(
 )
 ADMIN_LITE_KB = ReplyKeyboardMarkup(
     [
-        ["⚙️ Настройки"],
         ["📊 Статистика", "📢 Рассылка"],
         ["◀️ Выйти из админки"],
     ],
@@ -1401,7 +1402,6 @@ def neuro_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     cfg = provider_config(s)
     key_ok = bool(cfg["key"])
     admin = is_admin(user_id)
-    super_adm = is_super_admin(user_id)
 
     lines = [
         "⚙️ Настройки Нейрофея",
@@ -1413,9 +1413,6 @@ def neuro_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     ]
     if admin:
         lines.append(f"Поиск Tavily: {'включён 🌐' if s['search'] else 'выключен'}" + ("" if TAVILY_API_KEY else " ⚠️ ключ не задан"))
-    if super_adm:
-        lines.append(f"Supabase: {'подключён ☁️' if SUPABASE_ENABLED else 'не настроен'}")
-        lines.append(f"Админов: {len(ADMIN_IDS)}")
 
     rows = []
     if admin:
@@ -1448,7 +1445,7 @@ def neuro_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
                 callback_data="nssearch",
             )
         ])
-    rows.append([InlineKeyboardButton("🔙 Назад", callback_data="nsback")])
+    rows.append([InlineKeyboardButton("🔙 Назад в Нейрофей", callback_data="nsback")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 async def broadcast_worker(context, admin_chat: int, text: str) -> None:
@@ -2317,7 +2314,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.clear()
         await track_user(update.effective_user.id)
         await update.effective_message.reply_text(
-            "👋 Привет! Я Memofey v10.2\n"
+            "👋 Привет! Я Memofey v10.3\n"
             "🎭 Шаблоны — случайная картинка из твоей коллекции\n"
             "🖼 Выбрать шаблон — выбор вручную\n"
             "📸 Загрузить — сделать из фото шаблон\n"
@@ -2653,13 +2650,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         if text == "🛠 Админка" and is_admin(user.id):
             ud["flow"] = "admin"
-            kb = ADMIN_KB if is_super_admin(user.id) else ADMIN_LITE_KB
+            kb = ADMIN_SUPER_KB if is_super_admin(user.id) else ADMIN_LITE_KB
             await message.reply_text("🛠 Админ-панель:", reply_markup=kb)
-            return
-        if text == "⚙️ Настройки" and is_admin(user.id):
-            ud["flow"] = "admin"
-            txt, kb = neuro_settings_view(user.id)
-            await message.reply_text(txt, reply_markup=kb)
             return
         if text == "📸 Загрузить":
             ud["flow"] = "wait_upload"
@@ -2739,6 +2731,44 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             ud["pending"] = {"type": "broadcast", "text": text}
             ud["flow"] = "admin"
             await message.reply_text("📢 Подтверди рассылку:\n" + text[:1500], reply_markup=CONFIRM_KB)
+            return
+        if flow == "wait_add_admin":
+            if not is_super_admin(user.id):
+                ud.clear()
+                return
+            try:
+                uid = int(text.strip())
+            except ValueError:
+                await message.reply_text("❌ Некорректный ID. Пришли числовой ID пользователя.")
+                return
+            if uid == SUPER_ADMIN:
+                await message.reply_text("⚠️ Это супер-админ.")
+                ud["flow"] = "admin"
+                return
+            if add_admin_sync(uid):
+                await message.reply_text(f"✅ Пользователь {uid} назначен админом.", reply_markup=ADMIN_SUPER_KB)
+            else:
+                await message.reply_text(f"⚠️ Пользователь {uid} уже админ.", reply_markup=ADMIN_SUPER_KB)
+            ud["flow"] = "admin"
+            return
+        if flow == "wait_rm_admin":
+            if not is_super_admin(user.id):
+                ud.clear()
+                return
+            try:
+                uid = int(text.strip())
+            except ValueError:
+                await message.reply_text("❌ Некорректный ID. Пришли числовой ID пользователя.")
+                return
+            if uid == SUPER_ADMIN:
+                await message.reply_text("⚠️ Нельзя снять права супер-админа.")
+                ud["flow"] = "admin"
+                return
+            if remove_admin_sync(uid):
+                await message.reply_text(f"✅ Права админа сняты с {uid}.", reply_markup=ADMIN_SUPER_KB)
+            else:
+                await message.reply_text(f"⚠️ Пользователь {uid} не был админом.", reply_markup=ADMIN_SUPER_KB)
+            ud["flow"] = "admin"
             return
         if flow == "wait_text":
             top, bottom = parse_caption(text)
@@ -2846,9 +2876,18 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         if text == "📢 Рассылка":
             ud["flow"] = "wait_broadcast"
+            kb = ADMIN_SUPER_KB if is_super_admin(user.id) else ADMIN_LITE_KB
             await message.reply_text(
-                f"📢 Пришли текст рассылки (до {BROADCAST_MAX_LEN} символов).", reply_markup=ADMIN_KB if is_super_admin(user.id) else ADMIN_LITE_KB
+                f"📢 Пришли текст рассылки (до {BROADCAST_MAX_LEN} символов).", reply_markup=kb
             )
+            return
+        if text == "➕ Назначить админа" and is_super_admin(user.id):
+            ud["flow"] = "wait_add_admin"
+            await message.reply_text("➕ Пришли ID пользователя, которого нужно назначить админом:", reply_markup=ADMIN_SUPER_KB)
+            return
+        if text == "➖ Снять админа" and is_super_admin(user.id):
+            ud["flow"] = "wait_rm_admin"
+            await message.reply_text("➖ Пришли ID пользователя, с которого нужно снять права админа:", reply_markup=ADMIN_SUPER_KB)
             return
         if is_private:
             await message.reply_text("ℹ️ Используй кнопки меню или /start.", reply_markup=main_kb(user.id))
@@ -2950,7 +2989,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                         reply_markup=NEURO_KB,
                     )
                 else:
-                    kb = ADMIN_KB if is_super_admin(user_id) else ADMIN_LITE_KB
+                    kb = ADMIN_SUPER_KB if is_super_admin(user_id) else ADMIN_LITE_KB
                     await finish_callback(q, context, "🛠 Админ-панель:", kb)
                 return
             if cmd in {"nsmodel", "nstemp", "nstempask", "nsthink", "nsagent", "nssearch"}:
@@ -3244,7 +3283,7 @@ async def run_all() -> None:
             await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         s = get_user_settings(SUPER_ADMIN)
         print(
-            f"✅ Мемофей v10.2 запущен. Нейрофей: {provider_config(s)['label']}. "
+            f"✅ Мемофей v10.3 запущен. Нейрофей: {provider_config(s)['label']}. "
             f"Супер-админ: {SUPER_ADMIN}. Всего админов: {len(ADMIN_IDS)}. "
             f"Apilsin: {'ключ задан' if APILSIN_API_KEY else 'ключа нет'}. "
             f"Tavily: {'ключ задан' if TAVILY_API_KEY else 'ключа нет'}. "
