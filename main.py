@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v10.4: поиск по умолчанию выключен, Нейрофей принимает файлы с кодом."""
+"""Memofey v10.5: agent mode builds PDF documents from user images."""
 from __future__ import annotations
 
 import asyncio
@@ -50,6 +50,7 @@ def _parse_super_admin() -> int:
 
 
 SUPER_ADMIN = _parse_super_admin()
+
 DATA_DIR = os.getenv("MEMOFEY_DIR", BASE_DIR).strip() or BASE_DIR
 USER_TEMPLATES_DIR = os.path.join(DATA_DIR, "user_templates")
 PREVIEW_DIR = os.path.join(USER_TEMPLATES_DIR, ".previews")
@@ -102,6 +103,19 @@ CODE_FILE_EXTS = {
 }
 CODE_FILE_MAX_BYTES = int(os.getenv("CODE_FILE_MAX_BYTES", str(512 * 1024)))
 CODE_TEXT_LIMIT = int(os.getenv("CODE_TEXT_LIMIT", "24000"))
+
+IMAGE_DOC_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+NEURO_IMAGE_MAX = int(os.getenv("NEURO_IMAGE_MAX", "6"))
+NEURO_IMAGE_SIDE = int(os.getenv("NEURO_IMAGE_SIDE", "1280"))
+NEURO_STORE_SIDE = int(os.getenv("NEURO_STORE_SIDE", "2200"))
+IMG_BUFFER_CAP = int(os.getenv("IMG_BUFFER_CAP", "60"))
+IMG_BUFFER_TTL = float(os.getenv("IMG_BUFFER_TTL", "7200"))
+IMG_ALBUM_DELAY = float(os.getenv("IMG_ALBUM_DELAY", "1.6"))
+PDF_MAX_PAGES = int(os.getenv("PDF_MAX_PAGES", "60"))
+PDF_DPI = float(os.getenv("PDF_DPI", "150"))
+PDF_JPEG_QUALITY = int(os.getenv("PDF_JPEG_QUALITY", "88"))
+PDF_PAGE_SIDE = int(os.getenv("PDF_PAGE_SIDE", "2400"))
+PDF_TEXT_FONT_SIZE = int(os.getenv("PDF_TEXT_FONT_SIZE", "30"))
 
 POLLINATIONS_IMAGE_URL = os.getenv("POLLINATIONS_IMAGE_URL", "https://image.pollinations.ai/prompt/").rstrip("/") + "/"
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
@@ -166,11 +180,12 @@ SEARCH_SYSTEM_SUFFIX = (
 )
 
 RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.4"}
+HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.5"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
 GEN_SEM = asyncio.Semaphore(1)
+
 UPLOAD_BUFFERS: dict[int, list] = {}
 UPLOAD_TIMERS: dict[int, asyncio.Task] = {}
 
@@ -552,6 +567,7 @@ def _groq_vision_request(system_prompt: str, user_prompt: str, image_base64: str
             if attempt < 2:
                 time.sleep(2.0 + attempt * 2)
                 continue
+            return {"content": "", "error": last_error}
         return {"content": "", "error": last_error}
     return {"content": "", "error": last_error}
 
@@ -930,7 +946,7 @@ def add_user_sync(chat_id: int) -> bool:
             return False
         USERS.add(chat_id)
         save_json(USERS_FILE, sorted(USERS))
-    return True
+        return True
 
 
 def remove_users_sync(ids: set[int]) -> None:
@@ -1007,7 +1023,14 @@ ADMIN_LITE_KB = ReplyKeyboardMarkup(
 SUPPORT_KB = ReplyKeyboardMarkup([["◀️ Выйти из поддержки"]], resize_keyboard=True)
 UPLOAD_KB = ReplyKeyboardMarkup([["◀️ Назад"]], resize_keyboard=True)
 GEN_KB = ReplyKeyboardMarkup([["◀️ Назад"]], resize_keyboard=True)
-NEURO_KB = ReplyKeyboardMarkup([["⚙️ Настройки", "🧹 Очистить контекст"], ["◀️ Выйти из Нейрофея"]], resize_keyboard=True)
+NEURO_KB = ReplyKeyboardMarkup(
+    [
+        ["⚙️ Настройки", "🧹 Очистить контекст"],
+        ["📄 Собрать PDF", "🗑 Очистить картинки"],
+        ["◀️ Выйти из Нейрофея"],
+    ],
+    resize_keyboard=True,
+)
 CONFIRM_KB = InlineKeyboardMarkup(
     [[
         InlineKeyboardButton("✅ Подтвердить", callback_data="confirm"),
@@ -1189,10 +1212,20 @@ _FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
 ]
+_TEXT_FONT_CANDIDATES = [
+    "C:/Windows/Fonts/arial.ttf",
+    "C:/Windows/Fonts/segoeui.ttf",
+    "C:/Windows/Fonts/calibri.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+] + _FONT_CANDIDATES
 
 
-def _find_font() -> str | None:
-    for path in _FONT_CANDIDATES:
+def _find_font(candidates: list[str] | None = None) -> str | None:
+    for path in (candidates or _FONT_CANDIDATES):
         try:
             ImageFont.truetype(path, 12)
             return path
@@ -1202,6 +1235,7 @@ def _find_font() -> str | None:
 
 
 _FONT_PATH = _find_font()
+_TEXT_FONT_PATH = _find_font(_TEXT_FONT_CANDIDATES) or _FONT_PATH
 
 
 @lru_cache(maxsize=64)
@@ -1213,6 +1247,19 @@ def get_font(size: int):
             pass
     try:
         return ImageFont.truetype("DejaVuSans-Bold.ttf", size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+@lru_cache(maxsize=32)
+def get_text_font(size: int):
+    if _TEXT_FONT_PATH:
+        try:
+            return ImageFont.truetype(_TEXT_FONT_PATH, size)
+        except Exception:
+            pass
+    try:
+        return ImageFont.truetype("DejaVuSans.ttf", size)
     except Exception:
         return ImageFont.load_default()
 
@@ -1519,7 +1566,7 @@ def neuro_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         f"Модель: {cfg['label']}" + ("" if key_ok else " ⚠️ ключ не задан"),
         f"Температура: {float(s['temperature']):.2f}",
         f"Мышление: {'включено 🧠' if s['thinking'] else 'выключено'}",
-        f"Режим агента (файлы): {'включён 📦' if s['agent'] else 'выключен'}",
+        f"Режим агента (файлы, PDF): {'включён 📦' if s['agent'] else 'выключен'}",
     ]
     if admin:
         lines.append(f"Поиск Tavily: {'включён 🌐' if s['search'] else 'выключен'}" + ("" if TAVILY_API_KEY else " ⚠️ ключ не задан"))
@@ -1582,7 +1629,7 @@ async def broadcast_worker(context, admin_chat: int, text: str) -> None:
                     if attempt == 2:
                         return "fail"
                     await asyncio.sleep(1 + attempt)
-        return "fail"
+            return "fail"
 
     for pos in range(0, len(users), BROADCAST_CHUNK_SIZE):
         chunk = users[pos:pos + BROADCAST_CHUNK_SIZE]
@@ -1813,7 +1860,9 @@ NEURO_SYSTEM_PROMPT = (
     "Показывай только готовый ответ, без служебных строк и рассуждений. "
     "Если тебя просят построить таблицу, используй только текстовый формат (разделяй пробелами или табами). "
     "Пользователь может прислать файл с кодом или текстом: он будет дан блоком "
-    "[ФАЙЛ имя] ... [КОНЕЦ ФАЙЛА имя]. Работай с содержимым файла по заданию пользователя."
+    "[ФАЙЛ имя] ... [КОНЕЦ ФАЙЛА имя]. Работай с содержимым файла по заданию пользователя. "
+    "Пользователь может прислать одно или несколько изображений: они приложены к сообщению, "
+    "а их список дан строкой [ИЗОБРАЖЕНИЯ: ...]. Анализируй все изображения по порядку."
 )
 
 AGENT_SYSTEM_PROMPT = (
@@ -1829,7 +1878,25 @@ AGENT_SYSTEM_PROMPT = (
     "Если файл не нужен — отвечай обычным текстом без блоков.\n"
     "Пользователь может прислать файл с кодом: он дан блоком [ФАЙЛ имя] ... [КОНЕЦ ФАЙЛА имя]. "
     "Если просят исправить, доработать или переписать присланный файл — верни ПОЛНЫЙ обновлённый файл "
-    "целиком в блоке ===FILE: то_же_имя=== ... ===END===, без фрагментов и сокращений."
+    "целиком в блоке ===FILE: то_же_имя=== ... ===END===, без фрагментов и сокращений.\n"
+    "ИЗОБРАЖЕНИЯ И PDF:\n"
+    "Пользователь может прислать несколько изображений (фото или файлы-картинки). "
+    "Они приложены к сообщению, их порядок и имена даны строкой [ИЗОБРАЖЕНИЯ: 1) имя, 2) имя ...]. "
+    "Ранее присланные изображения этого чата перечислены строкой [БУФЕР ИЗОБРАЖЕНИЙ: ...] — они тоже доступны для сборки.\n"
+    "Если просят сделать PDF, документ, скан-книгу, альбом или объединить картинки в один файл — "
+    "НЕ пиши код и не объясняй, как это сделать. Верни управляющий блок сборки PDF:\n"
+    "===PDF: имя_файла.pdf | all===\n"
+    "===END===\n"
+    "Вместо all можно указать номера и диапазоны страниц в нужном порядке, например 1,3,2 или 1-4,7. "
+    "all означает все доступные изображения по порядку.\n"
+    "Если нужны текстовые страницы (титул, оглавление, описание, распознанный текст, выводы) — "
+    "добавь их ВНУТРИ блока PDF отдельными секциями:\n"
+    "===TEXTPAGE: Заголовок страницы===\n"
+    "текст страницы\n"
+    "===END===\n"
+    "Текстовые страницы вставляются в том месте, где ты их написал относительно списка изображений. "
+    "Вне блока PDF дай 1-2 предложения пояснения без markdown. "
+    "Если просят просто описать картинки — отвечай обычным текстом без блоков."
 )
 
 NEURO_HISTORIES: OrderedDict[int, list] = OrderedDict()
@@ -1897,6 +1964,8 @@ def filter_meta(text: str) -> str:
 
 
 _FILE_BLOCK_RE = re.compile(r"===FILE:\s*(.+?)\s*===\n(.*?)\n?===END===", re.DOTALL)
+_PDF_BLOCK_RE = re.compile(r"===PDF:\s*(.+?)\s*===\n?(.*?)\n?===END===", re.DOTALL)
+_TEXTPAGE_RE = re.compile(r"===TEXTPAGE:\s*(.*?)\s*===\n?(.*?)\n?===END===", re.DOTALL)
 _UNSAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -1921,6 +1990,239 @@ def extract_agent_files(text: str) -> tuple[str, list[tuple[str, str]]]:
     plain = _FILE_BLOCK_RE.sub(repl, text or "")
     plain = re.sub(r"\n{3,}", "\n\n", plain).strip()
     return plain, files
+
+
+def parse_pdf_spec(spec: str, total: int) -> list[int]:
+    spec = (spec or "").strip().lower()
+    if not spec or spec in ("all", "все", "всё", "*", "все страницы"):
+        return list(range(total))
+    order: list[int] = []
+    for chunk in re.split(r"[,;\s]+", spec):
+        if not chunk:
+            continue
+        m = re.fullmatch(r"(\d+)\s*[-–:]\s*(\d+)", chunk)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            step = 1 if b >= a else -1
+            for n in range(a, b + step, step):
+                if 1 <= n <= total and n - 1 not in order:
+                    order.append(n - 1)
+            continue
+        if chunk.isdigit():
+            n = int(chunk)
+            if 1 <= n <= total and n - 1 not in order:
+                order.append(n - 1)
+    return order or list(range(total))
+
+
+def extract_pdf_requests(text: str) -> tuple[str, list[dict]]:
+    requests_out: list[dict] = []
+
+    def repl(m):
+        header = (m.group(1) or "").strip()
+        body = m.group(2) or ""
+        if "|" in header:
+            name_part, spec_part = header.split("|", 1)
+        else:
+            name_part, spec_part = header, "all"
+        fname = sanitize_filename(name_part.strip())
+        if not fname.lower().endswith(".pdf"):
+            fname = (fname.rsplit(".", 1)[0] or "document") + ".pdf"
+        pages: list[dict] = []
+        cursor = 0
+        for tm in _TEXTPAGE_RE.finditer(body):
+            before = body[cursor:tm.start()]
+            for idx in parse_pdf_spec(before, 10_000):
+                pages.append({"kind": "image", "index": idx})
+            title = (tm.group(1) or "").strip()[:120]
+            content = (tm.group(2) or "").strip()
+            pages.append({"kind": "text", "title": title, "text": content})
+            cursor = tm.end()
+        tail = body[cursor:]
+        stripped_tail = _TEXTPAGE_RE.sub("", tail).strip()
+        if stripped_tail and not re.fullmatch(r"[\d\s,;\-–:]+|all|все|всё|\*", stripped_tail, re.IGNORECASE):
+            pages.append({"kind": "text", "title": "", "text": stripped_tail})
+        else:
+            for idx in parse_pdf_spec(stripped_tail or spec_part, 10_000):
+                pages.append({"kind": "image", "index": idx})
+        if not pages:
+            for idx in parse_pdf_spec(spec_part, 10_000):
+                pages.append({"kind": "image", "index": idx})
+        requests_out.append({"name": fname, "spec": spec_part.strip(), "pages": pages})
+        return ""
+
+    plain = _PDF_BLOCK_RE.sub(repl, text or "")
+    plain = re.sub(r"\n{3,}", "\n\n", plain).strip()
+    return plain, requests_out
+
+
+IMG_STORE: "OrderedDict[int, list[dict]]" = OrderedDict()
+IMG_STORE_LOCK = threading.RLock()
+
+
+def _img_purge_locked() -> None:
+    cutoff = time.time() - IMG_BUFFER_TTL
+    for cid in list(IMG_STORE.keys()):
+        items = [it for it in IMG_STORE[cid] if it.get("ts", 0) >= cutoff]
+        if items:
+            IMG_STORE[cid] = items[-IMG_BUFFER_CAP:]
+        else:
+            IMG_STORE.pop(cid, None)
+    while len(IMG_STORE) > MAX_HISTORY_CHATS:
+        IMG_STORE.popitem(last=False)
+
+
+def img_store_add(chat_id: int, data: bytes, name: str) -> int:
+    with IMG_STORE_LOCK:
+        _img_purge_locked()
+        items = IMG_STORE.setdefault(chat_id, [])
+        items.append({"data": data, "name": name, "ts": time.time()})
+        if len(items) > IMG_BUFFER_CAP:
+            del items[:-IMG_BUFFER_CAP]
+        IMG_STORE.move_to_end(chat_id)
+        return len(items)
+
+
+def img_store_list(chat_id: int) -> list[dict]:
+    with IMG_STORE_LOCK:
+        _img_purge_locked()
+        return [dict(it) for it in IMG_STORE.get(chat_id, [])]
+
+
+def img_store_count(chat_id: int) -> int:
+    with IMG_STORE_LOCK:
+        _img_purge_locked()
+        return len(IMG_STORE.get(chat_id, []))
+
+
+def img_store_clear(chat_id: int) -> int:
+    with IMG_STORE_LOCK:
+        items = IMG_STORE.pop(chat_id, [])
+        return len(items)
+
+
+def img_store_names(chat_id: int) -> str:
+    items = img_store_list(chat_id)
+    return ", ".join(f"{i + 1}) {it['name']}" for i, it in enumerate(items))
+
+
+def prepare_image_payload(raw: bytes) -> dict | None:
+    try:
+        with Image.open(BytesIO(raw)) as src:
+            img = ImageOps.exif_transpose(src)
+            img.load()
+            img = normalize_image_mode(img)
+            store = img.copy()
+        if max(store.size) > NEURO_STORE_SIDE:
+            store.thumbnail((NEURO_STORE_SIDE, NEURO_STORE_SIDE), RESAMPLE)
+        sbuf = BytesIO()
+        store.save(sbuf, "JPEG", quality=92, optimize=True)
+        view = store.copy()
+        if max(view.size) > NEURO_IMAGE_SIDE:
+            view.thumbnail((NEURO_IMAGE_SIDE, NEURO_IMAGE_SIDE), RESAMPLE)
+        vbuf = BytesIO()
+        view.save(vbuf, "JPEG", quality=85, optimize=True)
+        return {
+            "store": sbuf.getvalue(),
+            "b64": base64.b64encode(vbuf.getvalue()).decode("utf-8"),
+            "size": store.size,
+        }
+    except Exception:
+        return None
+
+
+def render_text_page(title: str, body: str) -> Image.Image:
+    width, height = 1240, 1754
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    margin = 90
+    max_w = width - 2 * margin
+    y = margin
+    if title:
+        tfont = get_font(46)
+        for line in wrap_text(draw, title, tfont, max_w)[:4]:
+            draw.text((margin, y), line, font=tfont, fill=(20, 20, 20))
+            y += 60
+        y += 10
+        draw.line([(margin, y), (width - margin, y)], fill=(180, 180, 180), width=2)
+        y += 34
+    font = get_text_font(PDF_TEXT_FONT_SIZE)
+    line_h = int(PDF_TEXT_FONT_SIZE * 1.45)
+    for paragraph in (body or "").splitlines():
+        if not paragraph.strip():
+            y += line_h // 2
+            continue
+        for line in wrap_text(draw, paragraph, font, max_w):
+            if y + line_h > height - margin:
+                return img
+            draw.text((margin, y), line, font=font, fill=(25, 25, 25))
+            y += line_h
+    return img
+
+
+def build_pdf_bytes(pages: list[dict], images: list[dict]) -> tuple[bytes | None, int, str]:
+    prepared: list[Image.Image] = []
+    skipped = 0
+    try:
+        for page in pages[:PDF_MAX_PAGES]:
+            if page.get("kind") == "text":
+                prepared.append(render_text_page(page.get("title", ""), page.get("text", "")))
+                continue
+            idx = int(page.get("index", -1))
+            if idx < 0 or idx >= len(images):
+                skipped += 1
+                continue
+            try:
+                with Image.open(BytesIO(images[idx]["data"])) as src:
+                    img = ImageOps.exif_transpose(src)
+                    img.load()
+                    img = normalize_image_mode(img)
+                    if max(img.size) > PDF_PAGE_SIDE:
+                        img.thumbnail((PDF_PAGE_SIDE, PDF_PAGE_SIDE), RESAMPLE)
+                    prepared.append(img.copy())
+            except Exception:
+                skipped += 1
+                continue
+        if not prepared:
+            return None, 0, "Нет пригодных страниц для PDF."
+        buf = BytesIO()
+        first, rest = prepared[0], prepared[1:]
+        first.save(
+            buf, "PDF", save_all=True, append_images=rest,
+            resolution=PDF_DPI, quality=PDF_JPEG_QUALITY,
+            title="Memofey document", producer="Memofey",
+        )
+        data = buf.getvalue()
+        note = f"Пропущено страниц: {skipped}. " if skipped else ""
+        if len(pages) > PDF_MAX_PAGES:
+            note += f"Обрезано до {PDF_MAX_PAGES} страниц. "
+        return data, len(prepared), note.strip()
+    except Exception as exc:
+        return None, 0, f"Ошибка сборки PDF: {str(exc)[:150]}"
+    finally:
+        for im in prepared:
+            try:
+                im.close()
+            except Exception:
+                pass
+
+
+_PDF_INTENT_RE = re.compile(
+    r"(?i)\b(pdf|пдф|пдфку|pdf-?документ)\b|пдф"
+)
+_PDF_ACTION_RE = re.compile(
+    r"(?i)(сделай|создай|собери|собирать|собрать|склей|склеить|объедини|объединить|"
+    r"преврати|конвертируй|конвертировать|сохрани|оформи|сверстай|нужен|нужно|хочу|давай|в один файл)"
+)
+
+
+def looks_like_pdf_request(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    if not _PDF_INTENT_RE.search(t):
+        return False
+    return bool(_PDF_ACTION_RE.search(t)) or len(t) <= 40
 
 
 def _stream_worker(cfg: dict, payload: dict, queue: asyncio.Queue, loop, stop: threading.Event) -> None:
@@ -1987,7 +2289,7 @@ def _stream_worker(cfg: dict, payload: dict, queue: asyncio.Queue, loop, stop: t
                 if piece:
                     parts.append(piece)
                     put({"type": "delta", "text": piece})
-        put({"type": "done", "text": "".join(parts), "usage": usage, "reasoning_chars": reasoning_chars})
+            put({"type": "done", "text": "".join(parts), "usage": usage, "reasoning_chars": reasoning_chars})
     except requests.exceptions.RequestException as exc:
         put({"type": "error", "message": f"Сеть: {str(exc)[:150]}", "status": 0, "retryable": True})
     except Exception as exc:
@@ -2235,7 +2537,7 @@ async def neuro_run(context, chat_id: int, ud: dict, cfg: dict, settings: dict,
         now = time.monotonic()
         shown = clean_response(text)
         if agent_mode:
-            shown = re.sub(r"===FILE:.*", "", shown, flags=re.DOTALL).strip() or "📦 Готовлю файлы…"
+            shown = re.split(r"===(?:FILE|PDF|TEXTPAGE):", shown)[0].strip() or "📦 Готовлю файлы…"
         if not shown or len(shown) < 40:
             return
         if now - state["last_edit"] < STREAM_EDIT_INTERVAL or len(shown) - state["last_len"] < 20:
@@ -2306,33 +2608,47 @@ async def neuro_run(context, chat_id: int, ud: dict, cfg: dict, settings: dict,
     return {"content": "", "error": "Превышен лимит шагов поиска.", **totals}
 
 
-async def neuro_image_base64(context, message) -> str | None:
-    file_id = None
-    if getattr(message, "photo", None):
-        file_id = message.photo[-1].file_id
-    elif getattr(message, "document", None) and (message.document.mime_type or "").startswith("image/"):
-        file_id = message.document.file_id
-    if not file_id:
-        return None
-    try:
-        file = await context.bot.get_file(file_id)
-        raw = bytes(await file.download_as_bytearray())
-        if len(raw) > MAX_UPLOAD_BYTES:
-            return None
+def message_image_refs(message) -> list[tuple[str, str]]:
+    refs: list[tuple[str, str]] = []
+    photos = getattr(message, "photo", None)
+    if photos:
+        refs.append((photos[-1].file_id, "photo"))
+    doc = getattr(message, "document", None)
+    if doc:
+        mime = (getattr(doc, "mime_type", "") or "").lower()
+        name = (getattr(doc, "file_name", "") or "").lower()
+        ext = os.path.splitext(name)[1]
+        if mime.startswith("image/") or ext in IMAGE_DOC_EXTS:
+            refs.append((doc.file_id, getattr(doc, "file_name", "") or "image.jpg"))
+    return refs
 
-        def shrink() -> str:
-            with Image.open(BytesIO(raw)) as src_img:
-                img = ImageOps.exif_transpose(src_img)
-                img.load()
-                img = normalize_image_mode(img)
-                img.thumbnail((1024, 1024), RESAMPLE)
-                buf = BytesIO()
-                img.save(buf, "JPEG", quality=85, optimize=True)
-                return base64.b64encode(buf.getvalue()).decode("utf-8")
 
-        return await asyncio.to_thread(shrink)
-    except Exception:
-        return None
+async def collect_message_images(context, messages: list) -> list[dict]:
+    out: list[dict] = []
+    for msg in messages:
+        for file_id, raw_name in message_image_refs(msg):
+            if len(out) >= NEURO_IMAGE_MAX:
+                return out
+            try:
+                file = await context.bot.get_file(file_id)
+                raw = bytes(await file.download_as_bytearray())
+            except Exception:
+                continue
+            if not raw or len(raw) > MAX_UPLOAD_BYTES:
+                continue
+            prepared = await asyncio.to_thread(prepare_image_payload, raw)
+            if not prepared:
+                continue
+            base = sanitize_filename(raw_name if raw_name != "photo" else f"photo_{uuid.uuid4().hex[:6]}.jpg")
+            if not os.path.splitext(base)[1]:
+                base += ".jpg"
+            out.append({
+                "name": base,
+                "b64": prepared["b64"],
+                "store": prepared["store"],
+                "size": prepared["size"],
+            })
+    return out
 
 
 def is_code_document(doc) -> bool:
@@ -2341,7 +2657,7 @@ def is_code_document(doc) -> bool:
     name = (getattr(doc, "file_name", "") or "").lower()
     ext = os.path.splitext(name)[1]
     mime = (getattr(doc, "mime_type", "") or "").lower()
-    if mime.startswith("image/"):
+    if mime.startswith("image/") or ext in IMAGE_DOC_EXTS:
         return False
     if ext in CODE_FILE_EXTS:
         return True
@@ -2425,7 +2741,138 @@ async def deliver_agent_files(context, chat_id: int, files: list[tuple[str, str]
             bio.close()
 
 
-async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
+async def deliver_pdf(context, chat_id: int, name: str, data: bytes, pages: int, note: str = "") -> bool:
+    if len(data) > 49 * 1024 * 1024:
+        try:
+            await context.bot.send_message(chat_id, "❌ PDF получился больше 49 МБ. Уменьши число картинок.")
+        except TelegramError:
+            pass
+        return False
+    link = None
+    if SUPABASE_ENABLED:
+        link = await sb_upload(f"agent/{chat_id}/{uuid.uuid4().hex[:8]}_{name}", data, "application/pdf")
+    caption = f"📄 {name} · страниц: {pages}"
+    if note:
+        caption += f"\n{note}"
+    if link:
+        caption += f"\n☁️ {link}"
+    bio = BytesIO(data)
+    bio.name = name
+    try:
+        await context.bot.send_document(chat_id, document=bio, caption=caption[:1024])
+        return True
+    except RetryAfter as exc:
+        await asyncio.sleep(exc.retry_after + 0.5)
+        bio.seek(0)
+        try:
+            await context.bot.send_document(chat_id, document=bio, caption=caption[:1024])
+            return True
+        except TelegramError:
+            return False
+    except TelegramError:
+        try:
+            await context.bot.send_message(chat_id, f"❌ Не удалось отправить PDF {name}.")
+        except TelegramError:
+            pass
+        return False
+    finally:
+        bio.close()
+
+
+async def build_pdf_from_buffer(context, chat_id: int, name: str = "document.pdf",
+                                status=None, spec: str = "all") -> bool:
+    images = await asyncio.to_thread(img_store_list, chat_id)
+    if not images:
+        text = "📄 Картинок пока нет. Пришли фото или файлы-картинки, потом нажми «📄 Собрать PDF»."
+        if status is not None:
+            try:
+                await status.edit_text(text)
+                return False
+            except TelegramError:
+                pass
+        try:
+            await context.bot.send_message(chat_id, text, reply_markup=NEURO_KB)
+        except TelegramError:
+            pass
+        return False
+    if status is None:
+        try:
+            status = await context.bot.send_message(chat_id, f"📄 Собираю PDF из {len(images)} изображений…")
+        except TelegramError:
+            status = None
+    else:
+        try:
+            await status.edit_text(f"📄 Собираю PDF из {len(images)} изображений…")
+        except TelegramError:
+            pass
+    order = parse_pdf_spec(spec, len(images))
+    pages = [{"kind": "image", "index": i} for i in order]
+    data, count, note = await asyncio.to_thread(build_pdf_bytes, pages, images)
+    if not data:
+        try:
+            if status is not None:
+                await status.edit_text(f"❌ Не удалось собрать PDF. {note}")
+            else:
+                await context.bot.send_message(chat_id, f"❌ Не удалось собрать PDF. {note}")
+        except TelegramError:
+            pass
+        return False
+    fname = sanitize_filename(name)
+    if not fname.lower().endswith(".pdf"):
+        fname = (fname.rsplit(".", 1)[0] or "document") + ".pdf"
+    ok = await deliver_pdf(context, chat_id, fname, data, count, note)
+    if ok and status is not None:
+        try:
+            await status.edit_text(
+                f"✅ PDF готов: {fname}, страниц: {count}.\n"
+                f"В буфере осталось {len(images)} картинок. «🗑 Очистить картинки» — начать новый документ."
+            )
+        except TelegramError:
+            pass
+    return ok
+
+
+async def handle_pdf_requests(context, chat_id: int, reqs: list[dict], status) -> list[str]:
+    images = await asyncio.to_thread(img_store_list, chat_id)
+    delivered: list[str] = []
+    for req in reqs[:4]:
+        if not images:
+            try:
+                await context.bot.send_message(
+                    chat_id,
+                    "📄 Для PDF нужны картинки. Пришли фото или файлы-картинки и повтори запрос.",
+                    reply_markup=NEURO_KB,
+                )
+            except TelegramError:
+                pass
+            break
+        try:
+            await status.edit_text(f"📄 Собираю {req['name']}…")
+        except TelegramError:
+            pass
+        pages = []
+        for page in req.get("pages") or []:
+            if page.get("kind") == "text":
+                pages.append(page)
+            else:
+                idx = int(page.get("index", 0))
+                if 0 <= idx < len(images):
+                    pages.append({"kind": "image", "index": idx})
+        if not pages:
+            pages = [{"kind": "image", "index": i} for i in range(len(images))]
+        data, count, note = await asyncio.to_thread(build_pdf_bytes, pages, images)
+        if not data:
+            try:
+                await context.bot.send_message(chat_id, f"❌ {req['name']}: {note}")
+            except TelegramError:
+                pass
+            continue
+        if await deliver_pdf(context, chat_id, req["name"], data, count, note):
+            delivered.append(f"{req['name']} ({count} стр.)")
+    return delivered
+
+
+async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages: list | None = None) -> None:
     if ud.get("neuro_busy"):
         await message.reply_text("⏳ Предыдущий вопрос ещё обрабатывается, подожди.")
         return
@@ -2435,42 +2882,89 @@ async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
         settings = get_user_settings(user_id)
         cfg = provider_config(settings)
         agent_mode = bool(settings.get("agent"))
-        user_text = ((getattr(message, "text", None) or getattr(message, "caption", None) or "").strip())[:NEURO_INPUT_LIMIT]
+
+        batch = [message] + list(extra_messages or [])
+        texts = []
+        for m in batch:
+            t = (getattr(m, "text", None) or getattr(m, "caption", None) or "").strip()
+            if t:
+                texts.append(t)
+        user_text = "\n".join(texts)[:NEURO_INPUT_LIMIT]
+
         code_file = await neuro_code_file(context, message)
         if code_file and code_file.get("error"):
             await message.reply_text(f"❌ {code_file['error']}", reply_markup=NEURO_KB)
             return
-        image_b64 = None if code_file else await neuro_image_base64(context, message)
-        if not user_text and not image_b64 and not code_file:
+
+        images = [] if code_file else await collect_message_images(context, batch)
+        for img in images:
+            await asyncio.to_thread(img_store_add, chat_id, img["store"], img["name"])
+        buffered = await asyncio.to_thread(img_store_count, chat_id)
+
+        if not user_text and not images and not code_file:
             doc = getattr(message, "document", None)
             if doc:
                 await message.reply_text(
-                    "📄 Этот формат я не читаю. Пришли код текстовым файлом: "
-                    ".py, .html, .css, .js, .json, .txt, .md, .sql, .bat и т.п.",
+                    "📄 Этот формат я не читаю. Пришли код текстовым файлом (.py, .html, .js, .txt), "
+                    "картинку (фото, .jpg, .png, .webp) или текст.",
                     reply_markup=NEURO_KB,
                 )
             else:
                 await message.reply_text("✍️ Пришли текст, фото или файл с кодом.", reply_markup=NEURO_KB)
             return
+
+        if images and not user_text and not agent_mode:
+            user_text = "Опиши, что на изображениях, и помоги по ним."
+
+        if images and not user_text and agent_mode:
+            names = ", ".join(f"{i + 1}) {im['name']}" for i, im in enumerate(images))
+            await message.reply_text(
+                f"🖼 Принято изображений: {len(images)} ({names}).\n"
+                f"В буфере документа: {buffered}.\n"
+                "Напиши «сделай pdf» или нажми «📄 Собрать PDF». "
+                "Можно добавить титул и подписи: «сделай pdf с титулом Отчёт и описанием каждой страницы».",
+                reply_markup=NEURO_KB,
+            )
+            return
+
+        if agent_mode and images and looks_like_pdf_request(user_text) and not re.search(
+            r"(?i)(титул|оглавлен|подпис|описан|распозна|текст|перевод|объясн|проанализир|вывод)", user_text
+        ):
+            status = await message.reply_text("📄 Собираю PDF…")
+            await build_pdf_from_buffer(context, chat_id, "document.pdf", status)
+            neuro_append(chat_id, "user", user_text)
+            neuro_append(chat_id, "assistant", "[Собран PDF из изображений]")
+            return
+
         if code_file:
             task_text = user_text or "Разбери этот файл: кратко объясни, что он делает, и укажи ошибки, если они есть."
             trunc_note = "\n[ВНИМАНИЕ: файл обрезан по лимиту символов]" if code_file.get("truncated") else ""
             display_text = (
-                f"{task_text}\n\n[ФАЙЛ {code_file['name']}]\n{code_file['text']}\n"
+                f"{task_text}\n[ФАЙЛ {code_file['name']}]\n{code_file['text']}\n"
                 f"[КОНЕЦ ФАЙЛА {code_file['name']}]{trunc_note}"
             )
             history_text = f"{task_text}\n[Прислан файл: {code_file['name']}, {len(code_file['text'])} символов]"
         else:
-            display_text = user_text or "Опиши, что на изображении, и помоги по нему."
+            display_text = user_text or "Опиши, что на изображениях, и помоги по ним."
             history_text = display_text
+            if images:
+                names = ", ".join(f"{i + 1}) {im['name']} ({im['size'][0]}x{im['size'][1]})" for i, im in enumerate(images))
+                display_text += f"\n[ИЗОБРАЖЕНИЯ: {names}]"
+                history_text += f"\n[Прислано изображений: {len(images)}]"
+            if agent_mode and buffered:
+                display_text += f"\n[БУФЕР ИЗОБРАЖЕНИЙ: {await asyncio.to_thread(img_store_names, chat_id)}]"
+
         snapshot = neuro_history_snapshot(chat_id)
-        if image_b64:
-            user_content = [
-                {"type": "text", "text": display_text},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
-            ]
+        if images:
+            user_content = [{"type": "text", "text": display_text}]
+            for im in images:
+                user_content.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{im['b64']}"},
+                })
         else:
             user_content = display_text
+
         system_prompt = AGENT_SYSTEM_PROMPT if agent_mode else NEURO_SYSTEM_PROMPT
         messages = [{"role": "system", "content": system_prompt}] + snapshot + [
             {"role": "user", "content": user_content}
@@ -2479,31 +2973,49 @@ async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
         status = await message.reply_text(
             "🤖 Нейрофей думает…" + (" 📦 (агент)" if agent_mode else "")
             + (f" 📄 {code_file['name']}" if code_file else "")
+            + (f" 🖼 {len(images)}" if images else "")
             + (" 🌐" if settings.get("search") and TAVILY_API_KEY and is_admin(user_id) else "")
         )
         async with AI_SEM:
             result = await neuro_run(context, chat_id, ud, cfg, settings, messages, max_tokens, agent_mode, status)
+
         raw_reply = result.get("content") or ""
         agent_files: list[tuple[str, str]] = []
+        pdf_reqs: list[dict] = []
         if agent_mode and raw_reply:
+            raw_reply, pdf_reqs = extract_pdf_requests(raw_reply)
             raw_reply, agent_files = extract_agent_files(raw_reply)
         reply = filter_meta(clean_response(raw_reply))
-        if not reply and not agent_files:
+
+        if not reply and not agent_files and not pdf_reqs:
             reason = result.get("error") or "модель не вернула ответ"
             try:
                 await status.edit_text(f"❌ Нейрофей не ответил.\nПричина: {reason}\nПопробуй очистить контекст (🧹).")
             except TelegramError:
                 pass
             return
+
         footer = usage_footer(result, cfg)
         if result.get("sources"):
             footer += "\n🌐 Источники:\n" + "\n".join(result["sources"][:3])
+
         neuro_append(chat_id, "user", history_text)
         hist_reply = reply or ""
         if agent_files:
             hist_reply += "\n[Файлы: " + ", ".join(f[0] for f in agent_files) + "]"
+
+        pdf_done: list[str] = []
+        if pdf_reqs:
+            pdf_done = await handle_pdf_requests(context, chat_id, pdf_reqs, status)
+            if pdf_done:
+                hist_reply += "\n[PDF: " + ", ".join(pdf_done) + "]"
         neuro_append(chat_id, "assistant", hist_reply.strip())
-        body = reply or ("📦 Файлы готовы:" if agent_files else "")
+
+        body = reply
+        if not body and pdf_done:
+            body = "📄 PDF готов: " + ", ".join(pdf_done)
+        elif not body and agent_files:
+            body = "📦 Файлы готовы:"
         full = (body + "\n" + footer).strip()
         chunks = [full[i:i + 3900] for i in range(0, len(full), 3900)]
         delivered = False
@@ -2531,6 +3043,33 @@ async def neuro_answer(context, chat_id: int, ud: dict, message) -> None:
         ud.pop("neuro_busy", None)
 
 
+async def flush_neuro_album(context, chat_id: int, ud: dict, key: str) -> None:
+    albums = context.bot_data.setdefault("neuro_albums", {})
+    await asyncio.sleep(IMG_ALBUM_DELAY)
+    entry = albums.pop(key, None)
+    if not entry:
+        return
+    msgs = entry.get("messages") or []
+    if not msgs:
+        return
+    async with chat_lock(context, chat_id):
+        await neuro_answer(context, chat_id, ud, msgs[0], extra_messages=msgs[1:])
+
+
+def queue_neuro_album(context, chat_id: int, ud: dict, message) -> None:
+    albums = context.bot_data.setdefault("neuro_albums", {})
+    key = f"{chat_id}:{message.media_group_id}"
+    entry = albums.get(key)
+    if entry is None:
+        entry = {"messages": [], "task": None}
+        albums[key] = entry
+    entry["messages"].append(message)
+    task = entry.get("task")
+    if task and not task.done():
+        task.cancel()
+    entry["task"] = asyncio.create_task(flush_neuro_album(context, chat_id, ud, key))
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_message or not update.effective_chat:
         return
@@ -2540,7 +3079,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.clear()
         await track_user(update.effective_user.id)
         await update.effective_message.reply_text(
-            "👋 Привет! Я Memofey v10.4\n"
+            "👋 Привет! Я Memofey v10.5\n"
             "🎭 Шаблоны — случайная картинка из твоей коллекции\n"
             "🖼 Выбрать шаблон — выбор вручную\n"
             "📸 Загрузить — сделать из фото шаблон\n"
@@ -2548,9 +3087,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "✍️ Добавить фразу — пополнить банк надписей (хранится в Supabase)\n"
             "🧠 Нейросеть — ИИ посмотрит картинку и придумает надпись\n"
             "🤖 Нейрофей — умный чат: текст, фото, файлы с кодом 📄\n"
+            "📄 В режиме агента Нейрофей собирает PDF из твоих картинок (альбомом или по одной)\n"
             "🆘 Техподдержка — связь с админом\n"
             "Своя надпись: ВЕРХ | НИЗ. Без «|» текст пойдёт вниз.\n"
-            "В группах работают команды /meme, /ai и /ask.",
+            "В группах работают команды /meme, /ai, /ask, /pdf.",
             reply_markup=main_kb(update.effective_user.id) if is_private else None,
         )
 
@@ -2592,23 +3132,46 @@ async def cmd_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     question = " ".join(context.args or []).strip()
     has_doc = bool(getattr(message, "document", None))
     if not question and not message.photo and not has_doc:
-        await message.reply_text("Использование: /ask твой вопрос (можно приложить файл с кодом)")
+        await message.reply_text("Использование: /ask твой вопрос (можно приложить файл с кодом или картинки)")
         return
     ud = context.user_data if chat.type == "private" else {}
     if question:
         class _Q:
             pass
+
         proxy = _Q()
         proxy.text = question
         proxy.caption = None
         proxy.photo = None
         proxy.document = getattr(message, "document", None)
+        proxy.media_group_id = None
         proxy.message_id = message.message_id
         proxy.reply_text = message.reply_text
         proxy.from_user = user
         await neuro_answer(context, chat.id, ud, proxy)
     else:
         await neuro_answer(context, chat.id, ud, message)
+
+
+async def cmd_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not message or not chat or not user:
+        return
+    await track_user(user.id)
+    name = " ".join(context.args or []).strip() or "document.pdf"
+    async with chat_lock(context, chat.id):
+        await build_pdf_from_buffer(context, chat.id, name)
+
+
+async def cmd_clearimg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if not message or not chat:
+        return
+    count = await asyncio.to_thread(img_store_clear, chat.id)
+    await message.reply_text(f"🗑 Буфер картинок очищен ({count}).")
 
 
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2851,7 +3414,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if target:
                 await answer_support(context, message, target)
                 return
-        if message.photo or (message.document and (message.document.mime_type or "").startswith("image/")):
+        has_image = bool(message_image_refs(message))
+        if has_image:
             if flow == "wait_upload":
                 await track_user(user.id)
                 user_id = user.id
@@ -2872,7 +3436,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 return
             elif flow == "neuro":
                 await track_user(user.id)
-                await neuro_answer(context, chat.id, ud, message)
+                if getattr(message, "media_group_id", None):
+                    queue_neuro_album(context, chat.id, ud, message)
+                else:
+                    await neuro_answer(context, chat.id, ud, message)
                 return
         if message.document and flow == "neuro":
             await track_user(user.id)
@@ -2913,6 +3480,13 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 neuro_reset_history(chat.id)
                 await message.reply_text("🧹 Контекст очищен. Задавай новый вопрос.", reply_markup=NEURO_KB)
                 return
+            if text == "🗑 Очистить картинки":
+                count = await asyncio.to_thread(img_store_clear, chat.id)
+                await message.reply_text(f"🗑 Буфер картинок очищен ({count}).", reply_markup=NEURO_KB)
+                return
+            if text == "📄 Собрать PDF":
+                await build_pdf_from_buffer(context, chat.id, "document.pdf")
+                return
             if text == "⚙️ Настройки":
                 txt, kb = neuro_settings_view(user.id)
                 await message.reply_text(txt, reply_markup=kb)
@@ -2927,14 +3501,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 return
             value = max(0.0, min(2.0, value))
             update_user_settings(user.id, temperature=round(value, 2))
-            if ud.get("prev_flow") == "neuro":
-                ud["flow"] = "neuro"
-                txt, kb = neuro_settings_view(user.id)
-                await message.reply_text(txt, reply_markup=kb)
-            else:
-                ud["flow"] = "admin"
-                txt, kb = neuro_settings_view(user.id)
-                await message.reply_text(txt, reply_markup=kb)
+            ud["flow"] = "neuro" if ud.get("prev_flow") == "neuro" else "admin"
+            txt, kb = neuro_settings_view(user.id)
+            await message.reply_text(txt, reply_markup=kb)
             return
         if flow == "wait_gen_prompt":
             if len(text) > GEN_PROMPT_MAX_LEN:
@@ -3062,10 +3631,14 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if s["search"] and TAVILY_API_KEY and is_admin(user.id):
                 extras.append("поиск 🌐")
             extras_str = (" · " + ", ".join(extras)) if extras else ""
+            buffered = await asyncio.to_thread(img_store_count, chat.id)
             await message.reply_text(
                 f"🤖 Нейрофей на связи ({cfg['label']}{extras_str}).\n"
                 "Пиши вопрос, пришли фото или файл с кодом 📄 (.py, .html, .js, .json, .txt и др.).\n"
                 "Файл можно прислать с подписью-заданием, например: «исправь ошибки».\n"
+                "🖼 Картинки: пришли альбом или по одной, затем напиши «сделай pdf» — соберу документ. "
+                "В режиме 📦 агента могу добавить титул, подписи и распознанный текст.\n"
+                f"В буфере картинок: {buffered}. Сборка — «📄 Собрать PDF», сброс — «🗑 Очистить картинки».\n"
                 "Чтобы получить готовый файл в ответ — включи 📦 агент в ⚙️ Настройках.\n"
                 "🧹 Очистить контекст — начать разговор заново.\n"
                 "Выход: «◀️ Выйти из Нейрофея».",
@@ -3484,8 +4057,8 @@ def build_memo_app() -> Application:
         Application.builder()
         .token(MEMO_TOKEN)
         .concurrent_updates(32)
-        .read_timeout(20)
-        .write_timeout(20)
+        .read_timeout(30)
+        .write_timeout(60)
         .connect_timeout(10)
         .pool_timeout(10)
         .build()
@@ -3494,6 +4067,8 @@ def build_memo_app() -> Application:
     app.add_handler(CommandHandler("meme", cmd_meme))
     app.add_handler(CommandHandler("ai", cmd_ai))
     app.add_handler(CommandHandler("ask", cmd_ask))
+    app.add_handler(CommandHandler("pdf", cmd_pdf))
+    app.add_handler(CommandHandler("clearimg", cmd_clearimg))
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("addadmin", cmd_addadmin))
     app.add_handler(CommandHandler("rmadmin", cmd_rmadmin))
@@ -3512,7 +4087,7 @@ async def run_all() -> None:
     global MEMO_TOKEN
     if not MEMO_TOKEN or len(MEMO_TOKEN) < 20:
         print("❌ КРИТИЧЕСКАЯ ОШИБКА: токен не задан или слишком короткий!", flush=True)
-        print("👉 Проверь переменную BOT_TOKEN в Render (Settings -> Environment Variables).", flush=True)
+        print("👉 Проверь переменную BOT_TOKEN в окружении.", flush=True)
         await asyncio.Event().wait()
         return
     apps = [build_memo_app()]
@@ -3526,7 +4101,9 @@ async def run_all() -> None:
             BotCommand("help", "Справка по боту"),
             BotCommand("meme", "Мем: /meme или /meme ВЕРХ | НИЗ"),
             BotCommand("ai", "Нейро-мем по случайному шаблону"),
-            BotCommand("ask", "Нейрофей: /ask вопрос (можно с файлом кода)"),
+            BotCommand("ask", "Нейрофей: /ask вопрос (можно с файлом или картинками)"),
+            BotCommand("pdf", "Собрать PDF из присланных картинок"),
+            BotCommand("clearimg", "Очистить буфер картинок"),
             BotCommand("reset", "Очистить контекст Нейрофея"),
             BotCommand("addadmin", "Назначить админа (только супер-админ)"),
             BotCommand("rmadmin", "Снять админа (только супер-админ)"),
@@ -3536,11 +4113,12 @@ async def run_all() -> None:
             await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         s = get_user_settings(SUPER_ADMIN)
         print(
-            f"✅ Мемофей v10.4 запущен. Нейрофей: {provider_config(s)['label']}. "
+            f"✅ Мемофей v10.5 запущен. Нейрофей: {provider_config(s)['label']}. "
             f"Супер-админ: {SUPER_ADMIN}. Всего админов: {len(ADMIN_IDS)}. "
             f"Apilsin: {'ключ задан' if APILSIN_API_KEY else 'ключа нет'}. "
             f"Tavily: {'ключ задан' if TAVILY_API_KEY else 'ключа нет'}. "
             f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}. "
+            f"PDF: до {PDF_MAX_PAGES} стр., {PDF_DPI} dpi. "
             f"AI_CONCURRENCY={AI_CONCURRENCY}. Остановка — Ctrl+C.",
             flush=True,
         )
