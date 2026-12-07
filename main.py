@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v10.9: HEIC support, Original Quality, Persistent Context."""
+"""Memofey v10.10: persistent storage, 10 chats per user, per-user model stats."""
 from __future__ import annotations
 
 import asyncio
@@ -26,14 +26,12 @@ from urllib.parse import quote
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-# --- HEIC SUPPORT ---
 try:
     import pillow_heif
     pillow_heif.register_heif_opener()
     HEIC_SUPPORTED = True
-except ImportError:
+except Exception:
     HEIC_SUPPORTED = False
-# --------------------
 
 from telegram import (
     BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -48,14 +46,23 @@ from telegram.ext import (
 logging.disable(logging.CRITICAL)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.getenv("MEMOFEY_DIR", BASE_DIR).strip() or BASE_DIR
+CONTEXT_DIR = os.path.join(DATA_DIR, "neuro_context")
+USER_TEMPLATES_DIR = os.path.join(DATA_DIR, "user_templates")
+PREVIEW_DIR = os.path.join(USER_TEMPLATES_DIR, ".previews")
+PHRASES_FILE = os.path.join(DATA_DIR, "custom_phrases.json")
+USERS_FILE = os.path.join(DATA_DIR, "users.json")
+ADMINS_FILE = os.path.join(DATA_DIR, "admins.json")
+USAGE_FILE = os.path.join(DATA_DIR, "usage_stats.json")
+USER_USAGE_FILE = os.path.join(DATA_DIR, "usage_by_user.json")
+USER_SETTINGS_FILE = os.path.join(DATA_DIR, "user_settings.json")
+CHATS_INDEX_FILE = os.path.join(DATA_DIR, "chats_index.json")
+
 MEMO_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 APILSIN_API_KEY = os.getenv("APILSIN_API_KEY", "").strip()
 SUPER_ADMIN_ID = 5877375975
 
-# --- PERSISTENCE CONFIG ---
-PERSISTENCE_DIR = os.path.join(BASE_DIR, "data", "neuro_context")
-os.makedirs(PERSISTENCE_DIR, exist_ok=True)
 
 def _parse_super_admin() -> int:
     raw = os.getenv("SUPER_ADMIN_ID") or os.getenv("ADMIN_ID") or str(SUPER_ADMIN_ID)
@@ -64,16 +71,8 @@ def _parse_super_admin() -> int:
     except ValueError:
         return SUPER_ADMIN_ID
 
-SUPER_ADMIN = _parse_super_admin()
 
-DATA_DIR = os.getenv("MEMOFEY_DIR", BASE_DIR).strip() or BASE_DIR
-USER_TEMPLATES_DIR = os.path.join(DATA_DIR, "user_templates")
-PREVIEW_DIR = os.path.join(USER_TEMPLATES_DIR, ".previews")
-PHRASES_FILE = os.path.join(DATA_DIR, "custom_phrases.json")
-USERS_FILE = os.path.join(DATA_DIR, "users.json")
-ADMINS_FILE = os.path.join(DATA_DIR, "admins.json")
-USAGE_FILE = os.path.join(DATA_DIR, "usage_stats.json")
-USER_SETTINGS_FILE = os.path.join(DATA_DIR, "user_settings.json")
+SUPER_ADMIN = _parse_super_admin()
 
 GROQ_API_URL = os.getenv("GROQ_API_URL", "https://api.groq.com/openai/v1/chat/completions")
 APILSIN_API_URL = os.getenv("APILSIN_API_URL", "https://apils.in/v1/chat/completions")
@@ -102,8 +101,8 @@ except Exception:
 NEURO_MAX_TOKENS = int(os.getenv("NEURO_MAX_TOKENS", "4096"))
 AGENT_MAX_TOKENS = int(os.getenv("AGENT_MAX_TOKENS", "16384"))
 NEURO_INPUT_LIMIT = 4000
-MAX_HISTORY_MESSAGES = 24
-MAX_HISTORY_CHATS = 500
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "40"))
+MAX_CHATS_PER_USER = int(os.getenv("MAX_CHATS_PER_USER", "10"))
 AI_CONCURRENCY = int(os.getenv("AI_CONCURRENCY", "4"))
 STREAM_EDIT_INTERVAL = float(os.getenv("STREAM_EDIT_INTERVAL", "0.9"))
 CONNECT_TIMEOUT = 15
@@ -119,17 +118,18 @@ CODE_FILE_EXTS = {
 CODE_FILE_MAX_BYTES = int(os.getenv("CODE_FILE_MAX_BYTES", str(512 * 1024)))
 CODE_TEXT_LIMIT = int(os.getenv("CODE_TEXT_LIMIT", "24000"))
 
-# --- HEIC EXTENSIONS ADDED ---
 IMAGE_DOC_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".heic", ".heif"}
 NEURO_IMAGE_MAX = int(os.getenv("NEURO_IMAGE_MAX", "8"))
-NEURO_VISION_SIDE = int(os.getenv("NEURO_VISION_SIDE", "1280")) 
+NEURO_VISION_SIDE = int(os.getenv("NEURO_VISION_SIDE", "1280"))
 IMG_ALBUM_DELAY = float(os.getenv("IMG_ALBUM_DELAY", "1.6"))
 DOC_MAX_PAGES = int(os.getenv("DOC_MAX_PAGES", "80"))
 PDF_DPI = float(os.getenv("PDF_DPI", "150"))
 PDF_JPEG_QUALITY = int(os.getenv("PDF_JPEG_QUALITY", "95"))
-DOC_IMAGE_SIDE = int(os.getenv("DOC_IMAGE_SIDE", "4096"))
+STORE_JPEG_QUALITY = int(os.getenv("STORE_JPEG_QUALITY", "95"))
+DOC_IMAGE_SIDE = int(os.getenv("DOC_IMAGE_SIDE", "8192"))
 DOC_TEXT_FONT_SIZE = int(os.getenv("DOC_TEXT_FONT_SIZE", "30"))
 TELEGRAM_FILE_LIMIT = 49 * 1024 * 1024
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
 
 POLLINATIONS_IMAGE_URL = os.getenv("POLLINATIONS_IMAGE_URL", "https://image.pollinations.ai/prompt/").rstrip("/") + "/"
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
@@ -147,7 +147,6 @@ JPEG_QUALITY = 88
 PREVIEW_QUALITY = 72
 PREVIEW_SIZE = 512
 MAX_MEME_SIZE = 1600
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 BROADCAST_CONCURRENCY = 8
 BROADCAST_CHUNK_SIZE = 30
 BROADCAST_MAX_LEN = 3500
@@ -180,9 +179,7 @@ SEARCH_TOOL = {
         "description": "Поиск актуальной информации в интернете.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Поисковый запрос"}
-            },
+            "properties": {"query": {"type": "string", "description": "Поисковый запрос"}},
             "required": ["query"],
         },
     },
@@ -194,7 +191,7 @@ SEARCH_SYSTEM_SUFFIX = (
 )
 
 RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.9"}
+HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.10"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
@@ -203,19 +200,6 @@ GEN_SEM = asyncio.Semaphore(1)
 UPLOAD_BUFFERS: dict[int, list] = {}
 UPLOAD_TIMERS: dict[int, asyncio.Task] = {}
 
-def _retry_after_seconds(resp, default: float) -> float:
-    try:
-        return min(120.0, max(1.0, float(resp.headers.get("Retry-After", ""))))
-    except (TypeError, ValueError):
-        pass
-    try:
-        m = re.search(r"[Rr]etry after (\d+)", resp.text or "")
-        if m:
-            return min(120.0, max(1.0, float(m.group(1))))
-    except Exception:
-        pass
-    return default
-
 IO_LOCK = threading.RLock()
 PHRASE_LOCK = threading.RLock()
 USER_LOCK = threading.RLock()
@@ -223,7 +207,9 @@ ADMIN_LOCK = threading.RLock()
 TEMPLATE_LOCK = threading.RLock()
 USAGE_LOCK = threading.RLock()
 SETTINGS_LOCK = threading.RLock()
-PERSISTENCE_LOCK = threading.RLock()
+CHATS_LOCK = threading.RLock()
+CONTEXT_LOCK = threading.RLock()
+
 
 def load_json(path: str, default):
     with IO_LOCK:
@@ -236,12 +222,14 @@ def load_json(path: str, default):
         except Exception:
             return default
 
+
 def save_json(path: str, data) -> bool:
     with IO_LOCK:
         tmp = f"{path}.{os.getpid()}.tmp"
         try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
             for attempt in range(3):
@@ -250,7 +238,7 @@ def save_json(path: str, data) -> bool:
                     return True
                 except OSError:
                     if attempt < 2:
-                        time.sleep(0.5)
+                        time.sleep(0.4)
                     else:
                         shutil.move(tmp, path)
                         return True
@@ -262,6 +250,15 @@ def save_json(path: str, data) -> bool:
                 pass
             return False
 
+
+def remove_file(path: str) -> None:
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
 _DEFAULT_USER_SETTINGS = {
     "model": "groq",
     "temperature": 0.4,
@@ -270,8 +267,7 @@ _DEFAULT_USER_SETTINGS = {
     "search": os.getenv("SEARCH_ENABLED", "0").strip() in ("1", "true", "yes"),
 }
 _USER_SETTINGS = load_json(USER_SETTINGS_FILE, {})
-if not isinstance(_USER_SETTINGS, dict):
-    _USER_SETTINGS = {}
+
 
 def get_user_settings(user_id: int) -> dict:
     with SETTINGS_LOCK:
@@ -287,12 +283,10 @@ def get_user_settings(user_id: int) -> dict:
         if s.get("model") not in MODEL_REGISTRY:
             s["model"] = "groq"
             changed = True
-        if not isinstance(s.get("search"), bool):
-            s["search"] = _DEFAULT_USER_SETTINGS["search"]
-            changed = True
         if changed:
             save_json(USER_SETTINGS_FILE, _USER_SETTINGS)
         return dict(s)
+
 
 def update_user_settings(user_id: int, **kw) -> dict:
     with SETTINGS_LOCK:
@@ -303,22 +297,26 @@ def update_user_settings(user_id: int, **kw) -> dict:
         save_json(USER_SETTINGS_FILE, _USER_SETTINGS)
         return dict(_USER_SETTINGS[uid])
 
+
 _ADMINS_LIST = load_json(ADMINS_FILE, [])
 ADMIN_IDS: set[int] = {SUPER_ADMIN}
-if isinstance(_ADMINS_LIST, list):
-    for x in _ADMINS_LIST:
-        if str(x).lstrip("-").isdigit():
-            ADMIN_IDS.add(int(x))
+for x in _ADMINS_LIST:
+    if str(x).lstrip("-").isdigit():
+        ADMIN_IDS.add(int(x))
+
 
 def is_super_admin(user_id: int) -> bool:
     return user_id == SUPER_ADMIN
 
+
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
+
 def admins_snapshot() -> list[int]:
     with ADMIN_LOCK:
-        return sorted([aid for aid in ADMIN_IDS if aid != SUPER_ADMIN])
+        return sorted(a for a in ADMIN_IDS if a != SUPER_ADMIN)
+
 
 def add_admin_sync(user_id: int) -> bool:
     if user_id == SUPER_ADMIN:
@@ -331,6 +329,7 @@ def add_admin_sync(user_id: int) -> bool:
     sb_upload_admins_sync()
     return True
 
+
 def remove_admin_sync(user_id: int) -> bool:
     if user_id == SUPER_ADMIN:
         return False
@@ -342,12 +341,14 @@ def remove_admin_sync(user_id: int) -> bool:
     sb_upload_admins_sync()
     return True
 
+
 def sb_upload_admins_sync() -> None:
     if not SUPABASE_ENABLED:
         return
     with ADMIN_LOCK:
         data = json.dumps(admins_snapshot(), ensure_ascii=False).encode("utf-8")
     sb_upload_sync(ADMINS_OBJECT, data, "application/json")
+
 
 def restore_admins_from_supabase() -> bool:
     if not SUPABASE_ENABLED:
@@ -369,19 +370,21 @@ def restore_admins_from_supabase() -> bool:
         save_json(ADMINS_FILE, admins_snapshot())
     return True
 
+
 def provider_config(settings: dict) -> dict:
-    key = settings.get("model", "groq")
-    cfg = MODEL_REGISTRY.get(key) or MODEL_REGISTRY["groq"]
+    cfg = MODEL_REGISTRY.get(settings.get("model", "groq")) or MODEL_REGISTRY["groq"]
     if cfg["provider"] == "apilsin":
         return {"url": APILSIN_API_URL, "key": APILSIN_API_KEY, "model": cfg["model"],
                 "provider": "apilsin", "label": cfg["label"]}
     return {"url": GROQ_API_URL, "key": GROQ_API_KEY, "model": cfg["model"],
             "provider": "groq", "label": cfg["label"]}
 
+
 def price_key(provider: str, model: str) -> str:
     if model in DEFAULT_PRICES_RUB:
         return model
     return f"{provider}:{model}"
+
 
 def calc_cost_rub(provider: str, model: str, tin: int, tout: int) -> float | None:
     prices = DEFAULT_PRICES_RUB.get(price_key(provider, model))
@@ -389,11 +392,13 @@ def calc_cost_rub(provider: str, model: str, tin: int, tout: int) -> float | Non
         return None
     return tin / 1_000_000 * prices[0] + tout / 1_000_000 * prices[1]
 
-_USAGE = load_json(USAGE_FILE, {})
-if not isinstance(_USAGE, dict):
-    _USAGE = {}
 
-def record_usage(provider: str, model: str, tin: int, tout: int, treas: int, estimated: bool) -> None:
+_USAGE = load_json(USAGE_FILE, {})
+_USER_USAGE = load_json(USER_USAGE_FILE, {})
+
+
+def record_usage(provider: str, model: str, tin: int, tout: int, treas: int,
+                 estimated: bool, user_id: int | None = None) -> None:
     key = f"{provider}:{model}"
     with USAGE_LOCK:
         row = _USAGE.setdefault(key, {"in": 0, "out": 0, "reason": 0, "req": 0, "est": 0})
@@ -404,18 +409,44 @@ def record_usage(provider: str, model: str, tin: int, tout: int, treas: int, est
         if estimated:
             row["est"] += 1
         save_json(USAGE_FILE, _USAGE)
+        if user_id:
+            urow = _USER_USAGE.setdefault(str(user_id), {})
+            u = urow.setdefault(key, {"in": 0, "out": 0, "reason": 0, "req": 0, "est": 0})
+            u["in"] += int(tin)
+            u["out"] += int(tout)
+            u["reason"] += int(treas)
+            u["req"] += 1
+            if estimated:
+                u["est"] += 1
+            save_json(USER_USAGE_FILE, _USER_USAGE)
+
 
 def usage_snapshot() -> dict:
     with USAGE_LOCK:
         return {k: dict(v) for k, v in _USAGE.items()}
 
+
+def user_usage_snapshot(user_id: int) -> dict:
+    with USAGE_LOCK:
+        return {k: dict(v) for k, v in (_USER_USAGE.get(str(user_id)) or {}).items()}
+
+
+def all_user_usage_snapshot() -> dict:
+    with USAGE_LOCK:
+        return {uid: {k: dict(v) for k, v in models.items()} for uid, models in _USER_USAGE.items()}
+
+
 def usage_reset() -> None:
     with USAGE_LOCK:
         _USAGE.clear()
+        _USER_USAGE.clear()
         save_json(USAGE_FILE, _USAGE)
+        save_json(USER_USAGE_FILE, _USER_USAGE)
+
 
 def estimate_tokens(text: str) -> int:
     return max(1, len(text or "") // 3)
+
 
 def messages_token_estimate(messages: list) -> int:
     total = 0
@@ -434,12 +465,13 @@ def messages_token_estimate(messages: list) -> int:
             total += estimate_tokens(str(fn.get("arguments") or "")) + 10
     return total
 
+
 def _extract_usage(usage: dict) -> tuple[int, int, int]:
     tin = int(usage.get("prompt_tokens") or 0)
     tout = int(usage.get("completion_tokens") or 0)
     det = usage.get("completion_tokens_details") or {}
-    treas = int(det.get("reasoning_tokens") or 0)
-    return tin, tout, treas
+    return tin, tout, int(det.get("reasoning_tokens") or 0)
+
 
 def _build_payload(cfg: dict, messages: list, temperature: float, max_tokens: int,
                    thinking: bool, stream: bool) -> dict:
@@ -453,13 +485,12 @@ def _build_payload(cfg: dict, messages: list, temperature: float, max_tokens: in
     if cfg["provider"] == "groq":
         payload["reasoning_effort"] = "low" if thinking else "none"
         payload["reasoning_format"] = "hidden"
-        if stream:
-            payload["stream_options"] = {"include_usage": True}
     else:
         payload["reasoning_effort"] = "medium" if thinking else "none"
-        if stream:
-            payload["stream_options"] = {"include_usage": True}
+    if stream:
+        payload["stream_options"] = {"include_usage": True}
     return payload
+
 
 def _degrade_payload(payload: dict, err_low: str) -> bool:
     changed = False
@@ -468,10 +499,9 @@ def _degrade_payload(payload: dict, err_low: str) -> bool:
             changed = True
         if payload.pop("reasoning_format", None) is not None:
             changed = True
-    if any(k in err_low for k in ("max_completion_tokens",)):
-        if "max_completion_tokens" in payload:
-            payload["max_tokens"] = payload.pop("max_completion_tokens")
-            changed = True
+    if "max_completion_tokens" in err_low and "max_completion_tokens" in payload:
+        payload["max_tokens"] = payload.pop("max_completion_tokens")
+        changed = True
     if "stream_options" in err_low or "include_usage" in err_low:
         if payload.pop("stream_options", None) is not None:
             changed = True
@@ -487,7 +517,23 @@ def _degrade_payload(payload: dict, err_low: str) -> bool:
             changed = True
     return changed
 
-def _groq_vision_request(system_prompt: str, user_prompt: str, image_base64: str, temperature: float = 0.7) -> dict:
+
+def _retry_after_seconds(resp, default: float) -> float:
+    try:
+        return min(120.0, max(1.0, float(resp.headers.get("Retry-After", ""))))
+    except (TypeError, ValueError):
+        pass
+    try:
+        m = re.search(r"[Rr]etry after (\d+)", resp.text or "")
+        if m:
+            return min(120.0, max(1.0, float(m.group(1))))
+    except Exception:
+        pass
+    return default
+
+
+def _groq_vision_request(system_prompt: str, user_prompt: str, image_base64: str,
+                         temperature: float = 0.7, user_id: int | None = None) -> dict:
     if not GROQ_API_KEY:
         return {"content": "", "error": "Не задан GROQ_API_KEY."}
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json", **HTTP_HEADERS}
@@ -527,7 +573,7 @@ def _groq_vision_request(system_prompt: str, user_prompt: str, image_base64: str
                     if est:
                         tin = messages_token_estimate(payload["messages"])
                         tout = estimate_tokens(content)
-                    record_usage("groq", QWEN_MODEL, tin, tout, treas, est)
+                    record_usage("groq", QWEN_MODEL, tin, tout, treas, est, user_id)
                     return {"content": content, "error": None}
                 last_error = "Groq вернул пустой ответ."
             except (KeyError, IndexError, ValueError, TypeError):
@@ -542,28 +588,30 @@ def _groq_vision_request(system_prompt: str, user_prompt: str, image_base64: str
         except ValueError:
             msg = resp.text[:150]
         last_error = f"HTTP {resp.status_code}: {str(msg)[:180]}"
-        if resp.status_code == 429:
-            if attempt < 2:
-                time.sleep(_retry_after_seconds(resp, 3 + attempt * 3))
-                continue
-        elif resp.status_code == 400:
+        if resp.status_code == 429 and attempt < 2:
+            time.sleep(_retry_after_seconds(resp, 3 + attempt * 3))
+            continue
+        if resp.status_code == 400:
             if attempt == 0 and _degrade_payload(payload, str(msg).lower()):
                 continue
             return {"content": "", "error": last_error}
-        elif resp.status_code >= 500:
-            if attempt < 2:
-                time.sleep(2.0 + attempt * 2)
-                continue
-            return {"content": "", "error": last_error}
+        if resp.status_code >= 500 and attempt < 2:
+            time.sleep(2.0 + attempt * 2)
+            continue
         return {"content": "", "error": last_error}
     return {"content": "", "error": last_error}
 
-async def groq_vision_chat(system_prompt: str, user_prompt: str, image_base64: str, temperature: float) -> dict:
+
+async def groq_vision_chat(system_prompt: str, user_prompt: str, image_base64: str,
+                           temperature: float, user_id: int | None = None) -> dict:
     async with AI_SEM:
-        return await asyncio.to_thread(_groq_vision_request, system_prompt, user_prompt, image_base64, temperature)
+        return await asyncio.to_thread(_groq_vision_request, system_prompt, user_prompt,
+                                       image_base64, temperature, user_id)
+
 
 _GEN_LOCK = threading.Lock()
 _GEN_LAST_TS = 0.0
+
 
 def _gen_sleep(min_interval: float) -> None:
     global _GEN_LAST_TS
@@ -572,12 +620,11 @@ def _gen_sleep(min_interval: float) -> None:
         time.sleep(wait)
     _GEN_LAST_TS = time.monotonic()
 
+
 def _pollinations_once(prompt: str, use_key: bool, model: str | None) -> dict:
     seed = random.randint(1, 2_000_000_000)
-    params = (
-        f"?width={GEN_WIDTH}&height={GEN_HEIGHT}&seed={seed}"
-        f"&nologo=true&private=true&safe=false&enhance=true"
-    )
+    params = (f"?width={GEN_WIDTH}&height={GEN_HEIGHT}&seed={seed}"
+              f"&nologo=true&private=true&safe=false&enhance=true")
     if model:
         params += f"&model={quote(model, safe='')}"
     url = POLLINATIONS_IMAGE_URL + quote(prompt, safe="") + params
@@ -604,10 +651,9 @@ def _pollinations_once(prompt: str, use_key: bool, model: str | None) -> dict:
         if resp.status_code in (401, 403):
             return {"data": None, "error": f"Ключ отклонён (HTTP {resp.status_code})."}
         if resp.status_code in (402, 429, 503):
-            delay = _retry_after_seconds(resp, 12 + attempt * 8)
             last_error = f"Лимит запросов (HTTP {resp.status_code})."
             if attempt < 2:
-                time.sleep(min(delay, 60))
+                time.sleep(min(_retry_after_seconds(resp, 12 + attempt * 8), 60))
                 continue
             return {"data": None, "error": last_error}
         try:
@@ -622,6 +668,7 @@ def _pollinations_once(prompt: str, use_key: bool, model: str | None) -> dict:
         return {"data": None, "error": last_error}
     return {"data": None, "error": last_error}
 
+
 def _pollinations_image_request(prompt: str) -> dict:
     prompt = " ".join((prompt or "").split())[:GEN_PROMPT_MAX_LEN]
     if not prompt:
@@ -635,7 +682,7 @@ def _pollinations_image_request(prompt: str) -> dict:
                     return {"data": res["data"], "error": None}
                 errors.append(f"API/{model or 'default'}: {res.get('error')}")
                 if "фильтром" in str(res.get("error")):
-                    return {"data": None, "error": "Запрос отклонён фильтром сервиса. Измени описание."}
+                    return {"data": None, "error": "Запрос отклонён фильтром сервиса."}
         for model in ([None] + list(GEN_MODELS)):
             res = _pollinations_once(prompt, False, model)
             if res.get("data"):
@@ -643,18 +690,20 @@ def _pollinations_image_request(prompt: str) -> dict:
             errors.append(f"free/{model or 'default'}: {res.get('error')}")
             if "фильтром" in str(res.get("error")):
                 break
-        tail = " / ".join(errors[-2:]) or "Сервис недоступен."
-        return {"data": None, "error": tail + " Попробуй ещё раз через минуту."}
+        return {"data": None, "error": (" / ".join(errors[-2:]) or "Сервис недоступен.") + " Попробуй через минуту."}
+
 
 async def pollinations_generate(prompt: str) -> dict:
     async with GEN_SEM:
         return await asyncio.to_thread(_pollinations_image_request, prompt)
+
 
 def _sb_headers(extra: dict | None = None) -> dict:
     h = {"apikey": SUPABASE_API_KEY, "Authorization": f"Bearer {SUPABASE_API_KEY}", **HTTP_HEADERS}
     if extra:
         h.update(extra)
     return h
+
 
 def sb_ensure_bucket() -> bool:
     if not SUPABASE_ENABLED:
@@ -671,6 +720,7 @@ def sb_ensure_bucket() -> bool:
         return r.status_code in (200, 201) or "exist" in (r.text or "").lower()
     except requests.exceptions.RequestException:
         return False
+
 
 def sb_upload_sync(object_path: str, data: bytes, content_type: str) -> str | None:
     if not SUPABASE_ENABLED or not data or len(data) > SUPABASE_MAX_BYTES:
@@ -689,20 +739,6 @@ def sb_upload_sync(object_path: str, data: bytes, content_type: str) -> str | No
         if r.status_code in (200, 201):
             if SUPABASE_PUBLIC:
                 return f"{SUPABASE_URL}/storage/v1/object/public/{SUPABASE_BUCKET}/{quote(object_path, safe='/')}"
-            try:
-                s = SESSION.post(
-                    f"{SUPABASE_URL}/storage/v1/object/sign/{SUPABASE_BUCKET}/{quote(object_path, safe='/')}",
-                    headers=_sb_headers({"Content-Type": "application/json"}),
-                    json={"expiresIn": 7 * 24 * 3600}, timeout=(10, 30),
-                )
-                if s.status_code == 200:
-                    signed = s.json().get("signedURL") or ""
-                    if signed.startswith("/"):
-                        return SUPABASE_URL + "/storage/v1" + signed
-                    if signed:
-                        return signed
-            except (requests.exceptions.RequestException, ValueError):
-                pass
             return None
         if r.status_code == 404 and attempt == 0:
             sb_ensure_bucket()
@@ -710,11 +746,13 @@ def sb_upload_sync(object_path: str, data: bytes, content_type: str) -> str | No
         return None
     return None
 
+
 async def sb_upload(object_path: str, data: bytes, content_type: str) -> str | None:
     if not SUPABASE_ENABLED:
         return None
     async with SB_SEM:
         return await asyncio.to_thread(sb_upload_sync, object_path, data, content_type)
+
 
 def sb_list_sync(prefix: str) -> list[str]:
     if not SUPABASE_ENABLED:
@@ -749,6 +787,7 @@ def sb_list_sync(prefix: str) -> list[str]:
         offset += 1000
     return out
 
+
 def sb_download_sync(object_path: str) -> bytes | None:
     if not SUPABASE_ENABLED:
         return None
@@ -763,6 +802,7 @@ def sb_download_sync(object_path: str) -> bytes | None:
         pass
     return None
 
+
 def sb_delete_sync(object_path: str) -> None:
     if not SUPABASE_ENABLED:
         return
@@ -773,6 +813,7 @@ def sb_delete_sync(object_path: str) -> None:
         )
     except requests.exceptions.RequestException:
         pass
+
 
 _PHRASE_KEYS = ("top", "bottom", "top_removed", "bottom_removed")
 BASE_TOP = [
@@ -796,8 +837,6 @@ BASE_BOTTOM = [
 ]
 
 _CUSTOM = load_json(PHRASES_FILE, {k: [] for k in _PHRASE_KEYS})
-if not isinstance(_CUSTOM, dict):
-    _CUSTOM = {}
 for _key in _PHRASE_KEYS:
     _value = _CUSTOM.get(_key, [])
     _CUSTOM[_key] = [p for p in _value if isinstance(p, str)] if isinstance(_value, list) else []
@@ -805,12 +844,15 @@ for _key in _PHRASE_KEYS:
 _PHRASE_CACHE: dict[str, list[str]] = {}
 _PHRASE_CACHE_LOCK = threading.RLock()
 
+
 def _invalidate_phrase_cache() -> None:
     with _PHRASE_CACHE_LOCK:
         _PHRASE_CACHE.clear()
 
+
 def normalize_phrase(text: str) -> str:
     return " ".join(text.upper().split())
+
 
 def _active_phrases(kind: str) -> list[str]:
     with _PHRASE_CACHE_LOCK:
@@ -824,16 +866,19 @@ def _active_phrases(kind: str) -> list[str]:
         _PHRASE_CACHE[kind] = result
     return result
 
+
 def get_phrases(kind: str) -> list[str]:
     with PHRASE_LOCK:
         return list(_active_phrases(kind))
+
 
 def sb_upload_phrases_sync() -> None:
     if not (SUPABASE_ENABLED and PHRASES_SYNC):
         return
     with PHRASE_LOCK:
-        data = json.dumps(_CUSTOM, ensure_ascii=False, indent=2).encode("utf-8")
+        data = json.dumps(_CUSTOM, ensure_ascii=False).encode("utf-8")
     sb_upload_sync(PHRASES_OBJECT, data, "application/json")
+
 
 def restore_phrases_from_supabase() -> bool:
     if not (SUPABASE_ENABLED and PHRASES_SYNC):
@@ -857,6 +902,7 @@ def restore_phrases_from_supabase() -> bool:
     _invalidate_phrase_cache()
     return True
 
+
 def add_phrase_sync(kind: str, raw: str) -> tuple[bool, str]:
     phrase = normalize_phrase(raw)[:200]
     if not phrase:
@@ -876,6 +922,7 @@ def add_phrase_sync(kind: str, raw: str) -> tuple[bool, str]:
     _invalidate_phrase_cache()
     return True, phrase
 
+
 def delete_phrase_sync(kind: str, phrase: str) -> bool:
     with PHRASE_LOCK:
         if phrase not in _active_phrases(kind):
@@ -892,15 +939,15 @@ def delete_phrase_sync(kind: str, phrase: str) -> bool:
     _invalidate_phrase_cache()
     return True
 
-_loaded_users = load_json(USERS_FILE, [])
-USERS: set[int] = (
-    {int(x) for x in _loaded_users if isinstance(x, (int, str)) and str(x).lstrip("-").isdigit()}
-    if isinstance(_loaded_users, list) else set()
-)
+
+USERS: set[int] = {int(x) for x in load_json(USERS_FILE, [])
+                   if isinstance(x, (int, str)) and str(x).lstrip("-").isdigit()}
+
 
 def users_snapshot() -> list[int]:
     with USER_LOCK:
         return sorted(USERS)
+
 
 def add_user_sync(chat_id: int) -> bool:
     with USER_LOCK:
@@ -910,6 +957,7 @@ def add_user_sync(chat_id: int) -> bool:
         save_json(USERS_FILE, sorted(USERS))
         return True
 
+
 def remove_users_sync(ids: set[int]) -> None:
     if not ids:
         return
@@ -917,11 +965,13 @@ def remove_users_sync(ids: set[int]) -> None:
         USERS.difference_update(ids)
         save_json(USERS_FILE, sorted(USERS))
 
+
 async def track_user(user_id: int) -> None:
     with USER_LOCK:
         exists = user_id in USERS
     if not exists:
         await asyncio.to_thread(add_user_sync, user_id)
+
 
 EXIT_BUTTONS = {"◀️ Назад", "◀️ Выйти из поддержки", "◀️ Выйти из админки", "◀️ Выйти из Нейрофея"}
 GROUP_ALLOWED_TEXTS = {
@@ -930,7 +980,7 @@ GROUP_ALLOWED_TEXTS = {
     "🎨 Сгенерировать картинку", "🤖 Нейрофей",
     "⬆️ Добавить верхнюю", "⬇️ Добавить нижнюю",
     "🛠 Админка", "🗑 Удалить шаблон", "🗑 Очистить всё", "🗑 Удалить фразу",
-    "📊 Статистика", "📢 Рассылка", "⚙️ Настройки",
+    "📊 Статистика", "📢 Рассылка", "⚙️ Настройки", "👥 Статистика по юзерам",
     "➕ Назначить админа", "➖ Снять админа",
 } | EXIT_BUTTONS
 
@@ -942,6 +992,7 @@ CAPTION_HELP = (
     "🧠 Нейросеть — ИИ посмотрит картинку и придумает сам."
 )
 
+
 def main_kb(user_id: int) -> ReplyKeyboardMarkup:
     rows = [
         ["🎭 Шаблоны", "🖼 Выбрать шаблон"],
@@ -952,6 +1003,7 @@ def main_kb(user_id: int) -> ReplyKeyboardMarkup:
     if is_admin(user_id):
         rows.append(["🛠 Админка"])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
 
 CAPTION_KB = ReplyKeyboardMarkup(
     [["🎲 Случайная надпись", "✍️ Своя надпись"], ["🧠 Нейросеть"], ["◀️ Назад"]],
@@ -965,43 +1017,47 @@ ADMIN_SUPER_KB = ReplyKeyboardMarkup(
         ["🗑 Удалить шаблон", "🗑 Очистить всё"],
         ["🗑 Удалить фразу"],
         ["➕ Назначить админа", "➖ Снять админа"],
-        ["📊 Статистика", "📢 Рассылка"],
+        ["📊 Статистика", "👥 Статистика по юзерам"],
+        ["📢 Рассылка"],
         ["◀️ Выйти из админки"],
     ],
     resize_keyboard=True,
 )
 ADMIN_LITE_KB = ReplyKeyboardMarkup(
-    [
-        ["📊 Статистика", "📢 Рассылка"],
-        ["◀️ Выйти из админки"],
-    ],
+    [["📊 Статистика", "📢 Рассылка"], ["◀️ Выйти из админки"]],
     resize_keyboard=True,
 )
 SUPPORT_KB = ReplyKeyboardMarkup([["◀️ Выйти из поддержки"]], resize_keyboard=True)
 UPLOAD_KB = ReplyKeyboardMarkup([["◀️ Назад"]], resize_keyboard=True)
 GEN_KB = ReplyKeyboardMarkup([["◀️ Назад"]], resize_keyboard=True)
 NEURO_KB = ReplyKeyboardMarkup(
-    [["⚙️ Настройки", "🧹 Очистить контекст"], ["◀️ Выйти из Нейрофея"]],
+    [
+        ["💬 Чаты", "➕ Новый чат"],
+        ["⚙️ Настройки", "🧹 Очистить контекст"],
+        ["◀️ Выйти из Нейрофея"],
+    ],
     resize_keyboard=True,
 )
 CONFIRM_KB = InlineKeyboardMarkup(
-    [[
-        InlineKeyboardButton("✅ Подтвердить", callback_data="confirm"),
-        InlineKeyboardButton("❌ Отмена", callback_data="cancelconfirm"),
-    ]]
+    [[InlineKeyboardButton("✅ Подтвердить", callback_data="confirm"),
+      InlineKeyboardButton("❌ Отмена", callback_data="cancelconfirm")]]
 )
 
+
 def setup_dirs() -> None:
-    os.makedirs(USER_TEMPLATES_DIR, exist_ok=True)
-    os.makedirs(PREVIEW_DIR, exist_ok=True)
+    for path in (DATA_DIR, CONTEXT_DIR, USER_TEMPLATES_DIR, PREVIEW_DIR):
+        os.makedirs(path, exist_ok=True)
+
 
 _TEMPLATE_CACHE: dict = {"ts": 0.0, "files": []}
 _TEMPLATE_CACHE_TTL = 1.5
 _TEMPLATE_CACHE_LOCK = threading.RLock()
 
+
 def invalidate_template_cache() -> None:
     with _TEMPLATE_CACHE_LOCK:
         _TEMPLATE_CACHE["ts"] = 0.0
+
 
 def list_templates() -> list[str]:
     now = time.monotonic()
@@ -1011,10 +1067,8 @@ def list_templates() -> list[str]:
     with TEMPLATE_LOCK:
         try:
             with os.scandir(USER_TEMPLATES_DIR) as entries:
-                files = sorted(
-                    e.path for e in entries
-                    if e.is_file() and e.name.lower().endswith((".jpg", ".jpeg", ".png"))
-                )
+                files = sorted(e.path for e in entries
+                               if e.is_file() and e.name.lower().endswith((".jpg", ".jpeg", ".png")))
         except OSError:
             files = []
     with _TEMPLATE_CACHE_LOCK:
@@ -1022,16 +1076,19 @@ def list_templates() -> list[str]:
         _TEMPLATE_CACHE["ts"] = now
     return files
 
+
 def preview_path(path: str) -> str:
-    name = os.path.basename(path)
-    return os.path.join(PREVIEW_DIR, f"{name}.preview.jpg")
+    return os.path.join(PREVIEW_DIR, f"{os.path.basename(path)}.preview.jpg")
+
 
 def normalize_image_mode(img: Image.Image) -> Image.Image:
-    if img.mode == "RGBA":
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
         bg = Image.new("RGB", img.size, (255, 255, 255))
-        bg.paste(img, mask=img.split()[3])
+        bg.paste(img, mask=img.split()[-1])
         return bg
     return img.convert("RGB") if img.mode != "RGB" else img
+
 
 def ensure_preview(path: str) -> str:
     preview = preview_path(path)
@@ -1048,6 +1105,7 @@ def ensure_preview(path: str) -> str:
     except Exception:
         return path
 
+
 def read_bytes(path: str) -> bytes | None:
     try:
         with open(path, "rb") as f:
@@ -1055,15 +1113,14 @@ def read_bytes(path: str) -> bytes | None:
     except OSError:
         return None
 
+
 def delete_template_file(path: str) -> None:
     for target in (path, preview_path(path)):
-        try:
-            os.remove(target)
-        except OSError:
-            pass
+        remove_file(target)
     invalidate_template_cache()
     if SUPABASE_ENABLED:
         sb_delete_sync(f"templates/{os.path.basename(path)}")
+
 
 def clear_all_templates() -> int:
     files = list_templates()
@@ -1073,25 +1130,16 @@ def clear_all_templates() -> int:
         with os.scandir(PREVIEW_DIR) as entries:
             for entry in entries:
                 if entry.is_file():
-                    try:
-                        os.remove(entry.path)
-                    except OSError:
-                        pass
+                    remove_file(entry.path)
     except OSError:
         pass
     invalidate_template_cache()
     return len(files)
 
+
 GEN_RAM: OrderedDict[str, dict] = OrderedDict()
 GEN_RAM_LOCK = threading.RLock()
 
-def gen_ram_store(data: bytes, prompt: str) -> str:
-    gen_id = uuid.uuid4().hex[:16]
-    with GEN_RAM_LOCK:
-        GEN_RAM[gen_id] = {"data": data, "prompt": prompt, "ts": time.time()}
-        GEN_RAM.move_to_end(gen_id)
-        _gen_ram_purge_locked()
-    return gen_id
 
 def _gen_ram_purge_locked() -> None:
     cutoff = time.time() - GEN_RAM_TTL
@@ -1102,14 +1150,26 @@ def _gen_ram_purge_locked() -> None:
     while len(GEN_RAM) > GEN_RAM_CAP:
         GEN_RAM.popitem(last=False)
 
+
+def gen_ram_store(data: bytes, prompt: str) -> str:
+    gen_id = uuid.uuid4().hex[:16]
+    with GEN_RAM_LOCK:
+        GEN_RAM[gen_id] = {"data": data, "prompt": prompt, "ts": time.time()}
+        GEN_RAM.move_to_end(gen_id)
+        _gen_ram_purge_locked()
+    return gen_id
+
+
 def gen_ram_get(gen_id: str) -> dict | None:
     with GEN_RAM_LOCK:
         _gen_ram_purge_locked()
         return GEN_RAM.get(gen_id)
 
+
 def gen_ram_pop(gen_id: str) -> dict | None:
     with GEN_RAM_LOCK:
         return GEN_RAM.pop(gen_id, None)
+
 
 def _save_jpeg_to_templates(payload: bytes, name: str) -> str:
     final = os.path.join(USER_TEMPLATES_DIR, name)
@@ -1124,6 +1184,7 @@ def _save_jpeg_to_templates(payload: bytes, name: str) -> str:
     invalidate_template_cache()
     return final
 
+
 def save_bytes_to_templates(payload: bytes) -> str:
     final = _save_jpeg_to_templates(payload, f"user_gen_{uuid.uuid4().hex[:10]}.jpg")
     try:
@@ -1132,14 +1193,14 @@ def save_bytes_to_templates(payload: bytes) -> str:
         pass
     return final
 
+
 def save_upload_sync(payload: bytes, owner_id: int) -> str:
     return _save_jpeg_to_templates(payload, f"user_{owner_id}_{uuid.uuid4().hex[:10]}.jpg")
 
+
 _FONT_CANDIDATES = [
-    "C:/Windows/Fonts/arialbd.ttf",
-    "C:/Windows/Fonts/arial.ttf",
-    "C:/Windows/Fonts/segoeuib.ttf",
-    "C:/Windows/Fonts/impact.ttf",
+    "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf",
+    "C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/impact.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
@@ -1147,9 +1208,7 @@ _FONT_CANDIDATES = [
     "/System/Library/Fonts/Helvetica.ttc",
 ]
 _TEXT_FONT_CANDIDATES = [
-    "C:/Windows/Fonts/arial.ttf",
-    "C:/Windows/Fonts/segoeui.ttf",
-    "C:/Windows/Fonts/calibri.ttf",
+    "C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/calibri.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
@@ -1157,8 +1216,9 @@ _TEXT_FONT_CANDIDATES = [
     "/System/Library/Fonts/Helvetica.ttc",
 ] + _FONT_CANDIDATES
 
-def _find_font(candidates: list[str] | None = None) -> str | None:
-    for path in (candidates or _FONT_CANDIDATES):
+
+def _find_font(candidates: list[str]) -> str | None:
+    for path in candidates:
         try:
             ImageFont.truetype(path, 12)
             return path
@@ -1166,8 +1226,10 @@ def _find_font(candidates: list[str] | None = None) -> str | None:
             continue
     return None
 
-_FONT_PATH = _find_font()
+
+_FONT_PATH = _find_font(_FONT_CANDIDATES)
 _TEXT_FONT_PATH = _find_font(_TEXT_FONT_CANDIDATES) or _FONT_PATH
+
 
 @lru_cache(maxsize=64)
 def get_font(size: int):
@@ -1181,6 +1243,7 @@ def get_font(size: int):
     except Exception:
         return ImageFont.load_default()
 
+
 @lru_cache(maxsize=32)
 def get_text_font(size: int):
     if _TEXT_FONT_PATH:
@@ -1193,12 +1256,14 @@ def get_text_font(size: int):
     except Exception:
         return ImageFont.load_default()
 
+
 def text_width(draw, text: str, font) -> float:
     try:
         return float(draw.textlength(text, font=font))
     except Exception:
         box = draw.textbbox((0, 0), text, font=font)
         return float(box[2] - box[0])
+
 
 def _split_long_word(draw, word: str, font, max_width: float) -> list[str]:
     parts, current = [], ""
@@ -1211,6 +1276,7 @@ def _split_long_word(draw, word: str, font, max_width: float) -> list[str]:
     if current:
         parts.append(current)
     return parts
+
 
 def wrap_text(draw, text: str, font, max_width: float) -> list[str]:
     lines, current = [], ""
@@ -1234,19 +1300,20 @@ def wrap_text(draw, text: str, font, max_width: float) -> list[str]:
         lines.append(current)
     return lines
 
+
 def draw_text_safe(draw, xy, text, font, stroke_width: int) -> None:
     try:
         draw.text(xy, text, font=font, fill="white", stroke_width=stroke_width, stroke_fill="black")
     except (TypeError, AttributeError):
         draw.text(xy, text, font=font, fill="white")
 
+
 def create_meme_image(path: str, top: str, bottom: str) -> BytesIO | None:
     try:
         with Image.open(path) as src:
             img = ImageOps.exif_transpose(src)
             img.load()
-            img = normalize_image_mode(img)
-            img = img.copy()
+            img = normalize_image_mode(img).copy()
         if max(img.size) > MAX_MEME_SIZE:
             img.thumbnail((MAX_MEME_SIZE, MAX_MEME_SIZE), RESAMPLE)
         width, height = img.size
@@ -1274,8 +1341,7 @@ def create_meme_image(path: str, top: str, bottom: str) -> BytesIO | None:
             y = start_y
             for line in lines:
                 w = text_width(draw, line, font)
-                x = max(0, int((width - w) // 2))
-                draw_text_safe(draw, (x, y), line, font, stroke)
+                draw_text_safe(draw, (max(0, int((width - w) // 2)), y), line, font, stroke)
                 y += line_h
 
         if top_lines:
@@ -1290,11 +1356,13 @@ def create_meme_image(path: str, top: str, bottom: str) -> BytesIO | None:
     except Exception:
         return None
 
+
 def parse_caption(text: str) -> tuple[str, str]:
     if "|" in text:
         first, second = text.split("|", 1)
         return normalize_phrase(first)[:200], normalize_phrase(second)[:200]
     return "", normalize_phrase(text)[:400]
+
 
 async def send_meme(context, chat_id: int, top: str, bottom: str, forced_path: str | None = None,
                     reply_to: int | None = None) -> None:
@@ -1324,24 +1392,26 @@ async def send_meme(context, chat_id: int, top: str, bottom: str, forced_path: s
                                          reply_to_message_id=reply_to)
         except TelegramError:
             pass
-    except BadRequest:
-        await context.bot.send_message(chat_id, "❌ Telegram отклонил изображение.")
     except TelegramError:
         pass
     finally:
         buf.close()
+
 
 async def random_meme(context, chat_id: int, forced_path: str | None) -> None:
     top = random.choice(get_phrases("top") or ["МЕМОФЕЙ"])
     bottom = random.choice(get_phrases("bottom") or ["А НА МОЁМ РАБОТАЛО"])
     await send_meme(context, chat_id, top, bottom, forced_path)
 
+
 ADMIN_REPLY_MAP: OrderedDict[int, int] = OrderedDict()
+
 
 def map_reply(message_id: int, chat_id: int) -> None:
     ADMIN_REPLY_MAP[message_id] = chat_id
     while len(ADMIN_REPLY_MAP) > 5000:
         ADMIN_REPLY_MAP.popitem(last=False)
+
 
 async def forward_to_admin(context, message, user) -> None:
     delivered = False
@@ -1362,6 +1432,7 @@ async def forward_to_admin(context, message, user) -> None:
     else:
         await message.reply_text("❌ Не удалось связаться с админом.", reply_markup=SUPPORT_KB)
 
+
 async def answer_support(context, message, chat_id: int) -> bool:
     try:
         await context.bot.send_message(chat_id, "🛠 Ответ техподдержки:")
@@ -1370,13 +1441,12 @@ async def answer_support(context, message, chat_id: int) -> bool:
     except Exception:
         return False
 
+
 async def show_template_page(context, chat_id: int, mode: str, page: int, old_message_id: int | None = None) -> None:
     files = await asyncio.to_thread(list_templates)
     if not files:
-        await context.bot.send_message(
-            chat_id, "❌ Шаблонов нет. Загрузи картинку через «📸 Загрузить».",
-            reply_markup=main_kb(chat_id),
-        )
+        await context.bot.send_message(chat_id, "❌ Шаблонов нет. Загрузи картинку через «📸 Загрузить».",
+                                       reply_markup=main_kb(chat_id))
         return
     pages = max(1, (len(files) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(0, min(page, pages - 1))
@@ -1425,11 +1495,10 @@ async def show_template_page(context, chat_id: int, mode: str, page: int, old_me
         nav.append(InlineKeyboardButton("➡️", callback_data=f"{prefix}nav:{page + 1}"))
     rows.append(nav)
     rows.append([InlineKeyboardButton("❌ Отмена", callback_data=f"{prefix}cancel")])
-    text = (
-        f"🖼 Шаблоны {start + 1}–{start + len(batch)} из {len(files)}."
-        + ("\nНажми номер, чтобы выбрать." if mode == "pick" else "\nНажми номер, чтобы удалить.")
-    )
+    text = (f"🖼 Шаблоны {start + 1}–{start + len(batch)} из {len(files)}."
+            + ("\nНажми номер, чтобы выбрать." if mode == "pick" else "\nНажми номер, чтобы удалить."))
     await context.bot.send_message(chat_id, text, reply_markup=InlineKeyboardMarkup(rows))
+
 
 def phrase_page_view(kind: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
     phrases = get_phrases(kind)
@@ -1445,8 +1514,8 @@ def phrase_page_view(kind: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
         lines.append("Список пуст.")
     rows = []
     for offset, phrase in enumerate(batch):
-        label = f"🗑 №{start + offset + 1} · {phrase[:28]}"
-        rows.append([InlineKeyboardButton(label, callback_data=f"phdel:{kind}:{start + offset}")])
+        rows.append([InlineKeyboardButton(f"🗑 №{start + offset + 1} · {phrase[:28]}",
+                                          callback_data=f"phdel:{kind}:{start + offset}")])
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton("⬅️", callback_data=f"phnav:{kind}:{page - 1}"))
@@ -1457,41 +1526,39 @@ def phrase_page_view(kind: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
     rows.append([InlineKeyboardButton("🏠 Главное меню", callback_data="home")])
     return "\n".join(lines)[:3800], InlineKeyboardMarkup(rows)
 
+
 async def send_phrase_menu(context, chat_id: int) -> None:
     kb = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("⬆️ Верхние", callback_data="ph:top:0"),
-            InlineKeyboardButton("⬇️ Нижние", callback_data="ph:bottom:0"),
-        ],
+        [InlineKeyboardButton("⬆️ Верхние", callback_data="ph:top:0"),
+         InlineKeyboardButton("⬇️ Нижние", callback_data="ph:bottom:0")],
         [InlineKeyboardButton("🏠 Главное меню", callback_data="home")],
     ])
-    await context.bot.send_message(
-        chat_id, "🗑 Удаление фраз.\nВыбери список. Удаление — с подтверждением.", reply_markup=kb,
-    )
+    await context.bot.send_message(chat_id, "🗑 Удаление фраз.\nВыбери список.", reply_markup=kb)
+
 
 def neuro_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     s = get_user_settings(user_id)
     cfg = provider_config(s)
-    key_ok = bool(cfg["key"])
     admin = is_admin(user_id)
     lines = [
         "⚙️ Настройки Нейрофея",
         "",
-        f"Модель: {cfg['label']}" + ("" if key_ok else " ⚠️ ключ не задан"),
+        f"Модель: {cfg['label']}" + ("" if cfg["key"] else " ⚠️ ключ не задан"),
         f"Температура: {float(s['temperature']):.2f}",
         f"Мышление: {'включено 🧠' if s['thinking'] else 'выключено'}",
         f"Режим агента (документы и файлы): {'включён 📦' if s['agent'] else 'выключен'}",
         "",
-        "Документы из картинок собираются автоматически по тексту запроса:",
+        "Документы собираются автоматически по тексту запроса:",
         "pdf, docx, xlsx, pptx, html, txt, md, csv, json, zip.",
-        f"Библиотеки: {'docx ✓' if has_docx() else 'docx ✗'} · "
-        f"{'xlsx ✓' if has_xlsx() else 'xlsx ✗'} · {'pptx ✓' if has_pptx() else 'pptx ✗'}",
+        f"Библиотеки: docx {'✓' if has_docx() else '✗'} · xlsx {'✓' if has_xlsx() else '✗'} · "
+        f"pptx {'✓' if has_pptx() else '✗'} · HEIC {'✓' if HEIC_SUPPORTED else '✗'}",
         "",
-        "Картинки хранятся в исходном качестве в твоём контексте.",
-        "«🧹 Очистить контекст» удаляет их.",
+        f"Чатов: до {MAX_CHATS_PER_USER}. Данные хранятся на сервере и переживают перезапуск.",
+        "🧹 Очистить контекст — стирает только текущий чат.",
     ]
     if admin:
-        lines.append(f"Поиск Tavily: {'включён 🌐' if s['search'] else 'выключен'}" + ("" if TAVILY_API_KEY else " ⚠️ ключ не задан"))
+        lines.append(f"Поиск Tavily: {'включён 🌐' if s['search'] else 'выключен'}"
+                     + ("" if TAVILY_API_KEY else " ⚠️ ключ не задан"))
     rows = []
     if admin:
         for key, cfg_m in MODEL_REGISTRY.items():
@@ -1503,27 +1570,19 @@ def neuro_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         InlineKeyboardButton("+0.1", callback_data="nstemp:up"),
     ])
     rows.append([InlineKeyboardButton("✍️ Задать температуру числом", callback_data="nstempask")])
-    rows.append([
-        InlineKeyboardButton(
-            "🧠 Мышление: выкл → вкл" if not s["thinking"] else "🧠 Мышление: вкл → выкл",
-            callback_data="nsthink",
-        )
-    ])
-    rows.append([
-        InlineKeyboardButton(
-            "📦 Агент: выкл → вкл" if not s["agent"] else "📦 Агент: вкл → выкл",
-            callback_data="nsagent",
-        )
-    ])
+    rows.append([InlineKeyboardButton(
+        "🧠 Мышление: выкл → вкл" if not s["thinking"] else "🧠 Мышление: вкл → выкл",
+        callback_data="nsthink")])
+    rows.append([InlineKeyboardButton(
+        "📦 Агент: выкл → вкл" if not s["agent"] else "📦 Агент: вкл → выкл",
+        callback_data="nsagent")])
     if admin:
-        rows.append([
-            InlineKeyboardButton(
-                "🌐 Поиск: выкл → вкл" if not s["search"] else "🌐 Поиск: вкл → выкл",
-                callback_data="nssearch",
-            )
-        ])
+        rows.append([InlineKeyboardButton(
+            "🌐 Поиск: выкл → вкл" if not s["search"] else "🌐 Поиск: вкл → выкл",
+            callback_data="nssearch")])
     rows.append([InlineKeyboardButton("🔙 Назад в Нейрофей", callback_data="nsback")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
+
 
 async def broadcast_worker(context, admin_chat: int, text: str) -> None:
     users = await asyncio.to_thread(users_snapshot)
@@ -1564,25 +1623,25 @@ async def broadcast_worker(context, admin_chat: int, text: str) -> None:
                     blocked.add(uid)
         try:
             await status.edit_text(
-                f"📢 Рассылка: {min(pos + BROADCAST_CHUNK_SIZE, len(users))}/{len(users)}\n✅ {sent} · ❌ {failed}"
-            )
+                f"📢 Рассылка: {min(pos + BROADCAST_CHUNK_SIZE, len(users))}/{len(users)}\n✅ {sent} · ❌ {failed}")
         except TelegramError:
             pass
         await asyncio.sleep(0.5)
     if blocked:
         await asyncio.to_thread(remove_users_sync, blocked)
     try:
-        await status.edit_text(
-            f"✅ Рассылка завершена.\nДоставлено: {sent}\nНе доставлено: {failed}\nЗаблокировали бота: {len(blocked)}"
-        )
+        await status.edit_text(f"✅ Рассылка завершена.\nДоставлено: {sent}\nНе доставлено: {failed}\n"
+                               f"Заблокировали бота: {len(blocked)}")
     except TelegramError:
         pass
+
 
 def spawn_background(context, coro) -> None:
     tasks = context.bot_data.setdefault("bg_tasks", set())
     task = asyncio.create_task(coro)
     tasks.add(task)
     task.add_done_callback(tasks.discard)
+
 
 class LRUDict(OrderedDict):
     def __init__(self, maxsize=10000):
@@ -1601,11 +1660,13 @@ class LRUDict(OrderedDict):
         if len(self) > self.maxsize:
             self.popitem(last=False)
 
+
 def chat_lock(context, chat_id: int) -> asyncio.Lock:
     locks = context.bot_data.setdefault("chat_locks", LRUDict())
     if chat_id not in locks:
         locks[chat_id] = asyncio.Lock()
     return locks[chat_id]
+
 
 async def safe_delete(context, chat_id: int, message_id: int | None) -> None:
     if not message_id:
@@ -1614,6 +1675,7 @@ async def safe_delete(context, chat_id: int, message_id: int | None) -> None:
         await context.bot.delete_message(chat_id, message_id)
     except TelegramError:
         pass
+
 
 async def finish_callback(q, context, text: str, kb=None) -> None:
     try:
@@ -1633,21 +1695,24 @@ async def finish_callback(q, context, text: str, kb=None) -> None:
             except TelegramError:
                 pass
 
+
 async def go_home(context, chat_id: int, user_id: int) -> None:
     await context.bot.send_message(chat_id, "🏠 Главное меню:", reply_markup=main_kb(user_id))
+
 
 def _clean_ai_content(text: str) -> str:
     if not text:
         return ""
-    text = re.sub(r"(?is).*?", "", text)
-    text = re.sub(r"(?is).*", "", text)
-    text = text.replace("```", " ")
-    return text.strip()
+    text = re.sub(r"(?is)<think>.*?</think>", "", text)
+    text = re.sub(r"(?is)<think>.*", "", text)
+    return text.replace("```", " ").strip()
+
 
 def _strip_meme_label(line: str) -> str:
     line = line.strip().strip('"«»“”').strip()
     line = re.sub(r"(?i)^(верх|низ|top|bottom)\s*[:：]\s*", "", line)
     return line.strip().strip('"«»“”').strip()
+
 
 def _extract_meme_lines(content: str) -> tuple[str, str]:
     content = _clean_ai_content(content)
@@ -1658,11 +1723,7 @@ def _extract_meme_lines(content: str) -> tuple[str, str]:
     if m_top and m_bot:
         return (_strip_meme_label(m_top.group(1).splitlines()[0])[:200],
                 _strip_meme_label(m_bot.group(1).splitlines()[0])[:200])
-    lines = []
-    for raw_line in content.splitlines():
-        line = _strip_meme_label(raw_line)
-        if line:
-            lines.append(line)
+    lines = [_strip_meme_label(x) for x in content.splitlines() if _strip_meme_label(x)]
     if not lines:
         return "", ""
     if len(lines) == 1 and " / " in lines[0]:
@@ -1672,9 +1733,10 @@ def _extract_meme_lines(content: str) -> tuple[str, str]:
         return lines[0][:200], lines[1][:200]
     return "", lines[0][:200]
 
+
 _PREVIEW_B64_CACHE: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
 _PREVIEW_B64_LOCK = threading.RLock()
-_PREVIEW_B64_CAP = 256
+
 
 def _image_base64(path: str) -> str | None:
     try:
@@ -1697,271 +1759,346 @@ def _image_base64(path: str) -> str | None:
     with _PREVIEW_B64_LOCK:
         _PREVIEW_B64_CACHE[preview] = (mtime, b64)
         _PREVIEW_B64_CACHE.move_to_end(preview)
-        while len(_PREVIEW_B64_CACHE) > _PREVIEW_B64_CAP:
+        while len(_PREVIEW_B64_CACHE) > 256:
             _PREVIEW_B64_CACHE.popitem(last=False)
     return b64
 
-async def generate_ai_caption(image_path: str) -> dict | None:
+
+async def generate_ai_caption(image_path: str, user_id: int | None = None) -> dict | None:
     try:
         image_path = await asyncio.to_thread(ensure_preview, image_path)
     except Exception:
         pass
     system_prompt = (
-        "Ты — автор коротких подписей для мемов. "
-        "Отвечай только на русском языке. "
-        "Нужно ровно две короткие строки без пояснений, без кавычек, без списков и без английского. "
-        "Формат ответа строго: ДВЕ ОТДЕЛЬНЫЕ строки, каждая с новой строки.\n"
-        "Первая строка начинается с ВЕРХ:, вторая строка начинается с НИЗ:.\n"
-        "Не пиши обе части в одной строке. Не используй символ /.\n"
-        "ВЕРХ: короткая ситуация\n"
-        "НИЗ: короткий панчлайн, ОТЛИЧНЫЙ от верхней строки"
+        "Ты — автор коротких подписей для мемов. Отвечай только на русском языке. "
+        "Нужно ровно две короткие строки без пояснений и кавычек.\n"
+        "Первая строка начинается с ВЕРХ:, вторая с НИЗ:.\n"
+        "ВЕРХ: короткая ситуация\nНИЗ: короткий панчлайн, отличный от верхней строки"
     )
-    user_prompt = (
-        "Придумай надпись для мема по этой картинке. "
-        "Верни только две строки в формате ВЕРХ и НИЗ."
-    )
+    user_prompt = "Придумай надпись для мема по этой картинке. Верни только две строки: ВЕРХ и НИЗ."
     img_base64 = await asyncio.to_thread(_image_base64, image_path)
     if not img_base64:
         return None
-    bad_markers = (
-        "ТЕКСТ В КАРТИНКЕ", "ПО ЭТОЙ КАРТИНКЕ", "ПРИДУМАЙ", "ОТВЕТЬ",
-        "ВЕРХ: ...", "НИЗ: ...", "ПРИМЕРЫ", "ТАК ДЕЛАТЬ",
-    )
+    bad_markers = ("ТЕКСТ В КАРТИНКЕ", "ПО ЭТОЙ КАРТИНКЕ", "ПРИДУМАЙ", "ОТВЕТЬ", "ВЕРХ: ...", "НИЗ: ...")
 
     def has_cyrillic(s: str) -> bool:
         return any("\u0400" <= ch <= "\u04FF" for ch in s)
 
     last_error = ""
     for attempt in range(2):
-        temperature = 0.7 if attempt == 0 else 0.25
-        final_user_prompt = user_prompt
-        if attempt == 1:
-            final_user_prompt += (
-                "\nНапоминание: нужен только русский язык. "
-                "Ответ строго из двух строк: ВЕРХ и НИЗ. Без пояснений."
-            )
-        result = await groq_vision_chat(system_prompt, final_user_prompt, img_base64, temperature)
+        result = await groq_vision_chat(system_prompt, user_prompt, img_base64,
+                                        0.7 if attempt == 0 else 0.25, user_id)
         content = result.get("content") or ""
         if not content:
             last_error = result.get("error") or "пустой ответ"
             continue
         top, bottom = _extract_meme_lines(content)
-        top = normalize_phrase(top)[:200]
-        bottom = normalize_phrase(bottom)[:200]
+        top, bottom = normalize_phrase(top)[:200], normalize_phrase(bottom)[:200]
         if any(marker in f"{top} {bottom}" for marker in bad_markers):
             continue
-        if not has_cyrillic(top + bottom):
-            continue
-        if not top or not bottom or top == bottom:
+        if not has_cyrillic(top + bottom) or not top or not bottom or top == bottom:
             continue
         return {"top": top, "bottom": bottom}
-    if last_error:
-        return {"error": last_error}
-    return None
+    return {"error": last_error} if last_error else None
+
 
 NEURO_SYSTEM_PROMPT = (
-    "Ты — Нейрофей, дружелюбный ассистент внутри бота мемофея. "
-    "Отвечай на русском языке, по сути. "
+    "Ты — Нейрофей, ассистент внутри бота мемофея. Отвечай на русском языке, по сути. "
     "Без вступлений и пересказа вопроса. Без markdown (**, *, #, `, $) и LaTeX. "
-    "Не выдумывай факты и числа: если данных не хватает, коротко скажи, каких именно. "
-    "Лучше сказать «не знаю», чем придумать. "
+    "Не выдумывай факты: если данных не хватает, скажи, каких именно. "
     "Показывай только готовый ответ, без служебных строк и рассуждений. "
-    "Если тебя просят построить таблицу, используй только текстовый формат (разделяй пробелами или табами). "
-    "Пользователь может прислать файл с кодом или текстом: он будет дан блоком "
-    "[ФАЙЛ имя] ... [КОНЕЦ ФАЙЛА имя]. Работай с содержимым файла по заданию пользователя. "
-    "Пользователь может прислать одно или несколько изображений: они приложены к сообщению, "
-    "а их список дан строкой [ИЗОБРАЖЕНИЯ: ...]. Анализируй все изображения по порядку."
+    "Таблицы делай текстом через пробелы или табы. "
+    "Файл пользователя дан блоком [ФАЙЛ имя] ... [КОНЕЦ ФАЙЛА имя]. "
+    "Изображения приложены к сообщению, их список дан строкой [ИЗОБРАЖЕНИЯ В ЧАТЕ: ...]."
 )
 
 AGENT_SYSTEM_PROMPT = (
     "Ты — Нейрофей в режиме агента. Отвечай на русском языке.\n"
-    "Когда пользователь просит презентацию, страницу, код, скрипт, таблицу данных или другой файл — "
-    "создай готовые файлы и верни их СТРОГО в таком формате, каждый файл отдельным блоком:\n"
-    "===FILE: имя_файла.расширение===\n"
-    "полное содержимое файла\n"
-    "===END===\n"
-    "Правила: имена файлов латиницей без пробелов; содержимое полное и рабочее, без сокращений и заглушек; "
-    "HTML-презентации делай одностраничными, со встроенными CSS и JS, без внешних зависимостей; "
-    "вне блоков файлов дай только краткое пояснение (1-3 предложения), без markdown. "
-    "Если файл не нужен — отвечай обычным текстом без блоков.\n"
-    "Пользователь может прислать файл с кодом: он дан блоком [ФАЙЛ имя] ... [КОНЕЦ ФАЙЛА имя]. "
-    "Если просят исправить, доработать или переписать присланный файл — верни ПОЛНЫЙ обновлённый файл "
-    "целиком в блоке ===FILE: то_же_имя=== ... ===END===, без фрагментов и сокращений.\n"
+    "Если нужен файл (код, страница, скрипт, таблица) — верни его строго так:\n"
+    "===FILE: имя_файла.расширение===\nполное содержимое\n===END===\n"
+    "Содержимое полное и рабочее, без заглушек. Вне блоков — 1-3 предложения пояснения без markdown.\n"
+    "Присланный файл дан блоком [ФАЙЛ имя] ... [КОНЕЦ ФАЙЛА имя]. Если просят исправить — верни ПОЛНЫЙ файл.\n"
     "ДОКУМЕНТЫ ИЗ ИЗОБРАЖЕНИЙ:\n"
-    "Пользователь присылает изображения, которые уже находятся в его контексте. "
-    "Их список дан строкой [ИЗОБРАЖЕНИЯ В КОНТЕКСТЕ: 1) имя, 2) имя ...]. "
-    "Если просят сделать документ из картинок (PDF, Word/docx, Excel/xlsx, PowerPoint/pptx, HTML, TXT, MD, CSV, ZIP) — "
-    "НЕ пиши код и не объясняй, как это сделать. Верни управляющий блок сборки документа:\n"
-    "===DOC: имя_файла.расширение | all===\n"
-    "===END===\n"
-    "Расширение выбирай по запросу пользователя: .pdf, .docx, .xlsx, .pptx, .html, .txt, .md, .csv, .zip. "
-    "Если формат не указан — .pdf.\n"
-    "Вместо all можно указать номера и диапазоны страниц в нужном порядке, например 1,3,2 или 1-4,7. "
-    "all означает все изображения из контекста по порядку.\n"
-    "Если нужны текстовые страницы (титул, оглавление, описание, распознанный текст, выводы) — "
-    "добавь их ВНУТРИ блока DOC отдельными секциями:\n"
-    "===TEXTPAGE: Заголовок страницы===\n"
-    "текст страницы\n"
-    "===END===\n"
-    "Текстовые страницы вставляются в том месте, где ты их написал относительно списка изображений. "
-    "Вне блока DOC дай 1-2 предложения пояснения без markdown. "
-    "Если просят просто описать картинки — отвечай обычным текстом без блоков."
+    "Изображения текущего чата перечислены строкой [ИЗОБРАЖЕНИЯ В ЧАТЕ: 1) имя, 2) имя ...].\n"
+    "Если просят документ из картинок (PDF, Word/docx, Excel/xlsx, PowerPoint/pptx, HTML, TXT, MD, CSV, ZIP) — "
+    "не пиши код, верни блок сборки:\n"
+    "===DOC: имя_файла.расширение | all===\n===END===\n"
+    "Расширение по запросу пользователя, по умолчанию .pdf. Вместо all можно номера и диапазоны (1,3,2 или 1-4).\n"
+    "Текстовые страницы добавляй внутри блока DOC секциями:\n"
+    "===TEXTPAGE: Заголовок===\nтекст\n===END===\n"
+    "Если просят просто описать картинки — отвечай текстом без блоков."
 )
 
-NEURO_HISTORIES: OrderedDict[int, list] = OrderedDict()
-_NEURO_LOCK = threading.RLock()
 
-def _context_file(chat_id: int) -> str:
-    return os.path.join(PERSISTENCE_DIR, f"{chat_id}.json")
+def _ctx_key(user_id: int, chat_id: str) -> str:
+    return f"{user_id}_{chat_id}"
 
-def _serialize_history(hist: list) -> list:
-    out = []
-    for entry in hist:
-        e = dict(entry)
-        imgs = e.get("images")
+
+def _ctx_path(user_id: int, chat_id: str) -> str:
+    return os.path.join(CONTEXT_DIR, f"{_ctx_key(user_id, chat_id)}.json")
+
+
+_CHATS_INDEX = load_json(CHATS_INDEX_FILE, {})
+_CONTEXT_CACHE: "OrderedDict[str, dict]" = OrderedDict()
+_CONTEXT_CACHE_CAP = int(os.getenv("CONTEXT_CACHE_CAP", "40"))
+
+
+def _new_chat_meta(title: str = "Чат 1") -> dict:
+    return {"title": title[:60], "created": time.time(), "updated": time.time(), "messages": 0, "images": 0}
+
+
+def _index_save() -> None:
+    save_json(CHATS_INDEX_FILE, _CHATS_INDEX)
+
+
+def chats_of(user_id: int) -> list[dict]:
+    with CHATS_LOCK:
+        entry = _CHATS_INDEX.setdefault(str(user_id), {"active": None, "chats": {}})
+        if not entry["chats"]:
+            cid = uuid.uuid4().hex[:8]
+            entry["chats"][cid] = _new_chat_meta()
+            entry["active"] = cid
+            _index_save()
+        if entry.get("active") not in entry["chats"]:
+            entry["active"] = next(iter(entry["chats"]))
+            _index_save()
+        out = []
+        for cid, meta in entry["chats"].items():
+            item = dict(meta)
+            item["id"] = cid
+            item["active"] = cid == entry["active"]
+            out.append(item)
+        out.sort(key=lambda x: x.get("created", 0))
+        return out
+
+
+def active_chat(user_id: int) -> str:
+    with CHATS_LOCK:
+        chats_of(user_id)
+        return _CHATS_INDEX[str(user_id)]["active"]
+
+
+def set_active_chat(user_id: int, chat_id: str) -> bool:
+    with CHATS_LOCK:
+        entry = _CHATS_INDEX.get(str(user_id))
+        if not entry or chat_id not in entry["chats"]:
+            return False
+        entry["active"] = chat_id
+        _index_save()
+        return True
+
+
+def create_chat(user_id: int, title: str | None = None) -> str | None:
+    with CHATS_LOCK:
+        entry = _CHATS_INDEX.setdefault(str(user_id), {"active": None, "chats": {}})
+        if len(entry["chats"]) >= MAX_CHATS_PER_USER:
+            return None
+        cid = uuid.uuid4().hex[:8]
+        entry["chats"][cid] = _new_chat_meta(title or f"Чат {len(entry['chats']) + 1}")
+        entry["active"] = cid
+        _index_save()
+        return cid
+
+
+def rename_chat(user_id: int, chat_id: str, title: str) -> bool:
+    with CHATS_LOCK:
+        entry = _CHATS_INDEX.get(str(user_id))
+        if not entry or chat_id not in entry["chats"]:
+            return False
+        entry["chats"][chat_id]["title"] = title.strip()[:60] or "Чат"
+        _index_save()
+        return True
+
+
+def delete_chat(user_id: int, chat_id: str) -> bool:
+    with CHATS_LOCK:
+        entry = _CHATS_INDEX.get(str(user_id))
+        if not entry or chat_id not in entry["chats"]:
+            return False
+        entry["chats"].pop(chat_id, None)
+        with CONTEXT_LOCK:
+            _CONTEXT_CACHE.pop(_ctx_key(user_id, chat_id), None)
+        remove_file(_ctx_path(user_id, chat_id))
+        if not entry["chats"]:
+            cid = uuid.uuid4().hex[:8]
+            entry["chats"][cid] = _new_chat_meta()
+            entry["active"] = cid
+        elif entry.get("active") == chat_id:
+            entry["active"] = next(iter(entry["chats"]))
+        _index_save()
+        return True
+
+
+def _serialize_context(ctx: dict) -> dict:
+    out = {"history": [], "last_document": ctx.get("last_document")}
+    for entry in ctx.get("history", []):
+        e = {"role": entry.get("role"), "content": entry.get("content", "")}
+        imgs = entry.get("images")
         if imgs:
-            serialized_imgs = []
+            serialized = []
             for im in imgs:
-                sim = dict(im)
-                store = sim.get("store")
+                sim = {"name": im.get("name"), "size": im.get("size"), "b64": im.get("b64")}
+                store = im.get("store")
                 if isinstance(store, Image.Image):
                     buf = BytesIO()
-                    # Сохраняем в JPEG высокого качества для диска
-                    if sim.get("mode") == "RGBA":
-                         bg = Image.new("RGB", store.size, (255, 255, 255))
-                         bg.paste(store, mask=store.split()[3])
-                         store = bg
-                    elif store.mode != "RGB":
-                        store = store.convert("RGB")
-                    store.save(buf, "JPEG", quality=95, optimize=True)
+                    normalize_image_mode(store).save(buf, "JPEG", quality=STORE_JPEG_QUALITY, optimize=True)
                     sim["store_b64"] = base64.b64encode(buf.getvalue()).decode("ascii")
-                    sim.pop("store", None)
-                serialized_imgs.append(sim)
-            e["images"] = serialized_imgs
-        out.append(e)
+                serialized.append(sim)
+            e["images"] = serialized
+        out["history"].append(e)
     return out
 
-def _deserialize_history(data: list) -> list:
-    out = []
-    for entry in data:
-        e = dict(entry)
-        imgs = e.get("images")
+
+def _deserialize_context(data: dict) -> dict:
+    ctx = {"history": [], "last_document": data.get("last_document")}
+    for entry in data.get("history", []):
+        e = {"role": entry.get("role"), "content": entry.get("content", "")}
+        imgs = entry.get("images")
         if imgs:
-            deserialized_imgs = []
+            restored = []
             for im in imgs:
-                sim = dict(im)
-                b64 = sim.get("store_b64")
-                if b64:
+                sim = {"name": im.get("name"), "size": im.get("size"), "b64": im.get("b64")}
+                raw = im.get("store_b64")
+                if raw:
                     try:
-                        sim["store"] = Image.open(BytesIO(base64.b64decode(b64)))
-                        sim["store"].load()
+                        img = Image.open(BytesIO(base64.b64decode(raw)))
+                        img.load()
+                        sim["store"] = img
                     except Exception:
                         continue
-                    sim.pop("store_b64", None)
-                deserialized_imgs.append(sim)
-            e["images"] = deserialized_imgs
-        out.append(e)
-    return out
+                restored.append(sim)
+            e["images"] = restored
+        ctx["history"].append(e)
+    return ctx
 
-def save_context_to_disk(chat_id: int) -> None:
-    with PERSISTENCE_LOCK:
-        hist = NEURO_HISTORIES.get(chat_id)
-        if not hist:
-            path = _context_file(chat_id)
-            if os.path.exists(path):
-                try: os.remove(path)
-                except: pass
+
+def _save_context(user_id: int, chat_id: str) -> None:
+    key = _ctx_key(user_id, chat_id)
+    with CONTEXT_LOCK:
+        ctx = _CONTEXT_CACHE.get(key)
+        if ctx is None:
             return
         try:
-            data = _serialize_history(hist)
-            path = _context_file(chat_id)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-            os.replace(tmp, path)
+            data = _serialize_context(ctx)
         except Exception:
-            pass
-
-def load_context_from_disk() -> None:
-    with PERSISTENCE_LOCK:
-        try:
-            files = os.listdir(PERSISTENCE_DIR)
-        except OSError:
             return
-        for fname in files:
-            if not fname.endswith(".json"): continue
+    save_json(_ctx_path(user_id, chat_id), data)
+
+
+def load_context(user_id: int, chat_id: str) -> dict:
+    key = _ctx_key(user_id, chat_id)
+    with CONTEXT_LOCK:
+        cached = _CONTEXT_CACHE.get(key)
+        if cached is not None:
+            _CONTEXT_CACHE.move_to_end(key)
+            return cached
+    raw = load_json(_ctx_path(user_id, chat_id), {})
+    ctx = _deserialize_context(raw) if raw else {"history": [], "last_document": None}
+    with CONTEXT_LOCK:
+        _CONTEXT_CACHE[key] = ctx
+        _CONTEXT_CACHE.move_to_end(key)
+        while len(_CONTEXT_CACHE) > _CONTEXT_CACHE_CAP:
+            old_key, old_ctx = _CONTEXT_CACHE.popitem(last=False)
             try:
-                cid = int(fname.replace(".json", ""))
-                path = os.path.join(PERSISTENCE_DIR, fname)
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                hist = _deserialize_history(data)
-                if hist:
-                    NEURO_HISTORIES[cid] = hist
+                save_json(os.path.join(CONTEXT_DIR, f"{old_key}.json"), _serialize_context(old_ctx))
             except Exception:
-                continue
+                pass
+    return ctx
 
-def neuro_history_snapshot(chat_id: int) -> list:
-    with _NEURO_LOCK:
-        hist = NEURO_HISTORIES.get(chat_id, [])
-        if chat_id in NEURO_HISTORIES:
-            NEURO_HISTORIES.move_to_end(chat_id)
-        return [dict(m) for m in hist]
 
-def neuro_append(chat_id: int, role: str, content: str, images: list[dict] | None = None) -> None:
-    with _NEURO_LOCK:
-        hist = NEURO_HISTORIES.setdefault(chat_id, [])
+def ctx_history(user_id: int, chat_id: str) -> list:
+    ctx = load_context(user_id, chat_id)
+    with CONTEXT_LOCK:
+        return [{"role": e.get("role"), "content": e.get("content", "")} for e in ctx["history"]]
+
+
+def ctx_append(user_id: int, chat_id: str, role: str, content: str, images: list[dict] | None = None) -> None:
+    ctx = load_context(user_id, chat_id)
+    with CONTEXT_LOCK:
         entry = {"role": role, "content": content}
         if images:
             entry["images"] = [dict(im) for im in images]
-        hist.append(entry)
-        if len(hist) > MAX_HISTORY_MESSAGES:
-            hist[:] = hist[-MAX_HISTORY_MESSAGES:]
-        NEURO_HISTORIES.move_to_end(chat_id)
-        while len(NEURO_HISTORIES) > MAX_HISTORY_CHATS:
-            NEURO_HISTORIES.popitem(last=False)
-        save_context_to_disk(chat_id)
+        ctx["history"].append(entry)
+        if len(ctx["history"]) > MAX_HISTORY_MESSAGES:
+            ctx["history"][:] = ctx["history"][-MAX_HISTORY_MESSAGES:]
+    with CHATS_LOCK:
+        meta = (_CHATS_INDEX.get(str(user_id)) or {}).get("chats", {}).get(chat_id)
+        if meta is not None:
+            meta["updated"] = time.time()
+            meta["messages"] = sum(1 for e in ctx["history"] if e.get("role") == "user")
+            meta["images"] = sum(len(e.get("images") or []) for e in ctx["history"])
+            if meta.get("title", "").startswith("Чат ") and role == "user" and content:
+                clean = re.sub(r"\[.*?\]", "", content).strip()
+                if clean:
+                    meta["title"] = clean[:40]
+            _index_save()
+    _save_context(user_id, chat_id)
 
-def neuro_reset_context(chat_id: int) -> None:
-    with _NEURO_LOCK:
-        NEURO_HISTORIES.pop(chat_id, None)
-        path = _context_file(chat_id)
-        if os.path.exists(path):
-            try: os.remove(path)
-            except: pass
 
-def context_images(chat_id: int) -> list[dict]:
-    with _NEURO_LOCK:
-        hist = NEURO_HISTORIES.get(chat_id, [])
-        out: list[dict] = []
-        for entry in hist:
+def ctx_images(user_id: int, chat_id: str) -> list[dict]:
+    ctx = load_context(user_id, chat_id)
+    with CONTEXT_LOCK:
+        out = []
+        for entry in ctx["history"]:
             for im in entry.get("images") or []:
                 out.append(dict(im))
         return out
 
+
+def ctx_clear(user_id: int, chat_id: str) -> None:
+    with CONTEXT_LOCK:
+        _CONTEXT_CACHE[_ctx_key(user_id, chat_id)] = {"history": [], "last_document": None}
+    remove_file(_ctx_path(user_id, chat_id))
+    with CHATS_LOCK:
+        meta = (_CHATS_INDEX.get(str(user_id)) or {}).get("chats", {}).get(chat_id)
+        if meta is not None:
+            meta["messages"] = 0
+            meta["images"] = 0
+            meta["updated"] = time.time()
+            _index_save()
+
+
+def ctx_set_last_document(user_id: int, chat_id: str, name: str, data: bytes, pages: int) -> None:
+    ctx = load_context(user_id, chat_id)
+    with CONTEXT_LOCK:
+        ctx["last_document"] = {
+            "name": name,
+            "pages": pages,
+            "data_b64": base64.b64encode(data).decode("ascii") if len(data) <= 20 * 1024 * 1024 else None,
+        }
+    _save_context(user_id, chat_id)
+
+
+def ctx_last_document(user_id: int, chat_id: str) -> dict | None:
+    ctx = load_context(user_id, chat_id)
+    with CONTEXT_LOCK:
+        doc = ctx.get("last_document")
+        return dict(doc) if doc else None
+
+
 def clean_response(text: str) -> str:
     if not text:
         return ""
-    text = re.sub(r"(?is).*?", "", text)
-    text = re.sub(r"(?is).*$", "", text)
+    text = re.sub(r"(?is)<think>.*?</think>", "", text)
+    text = re.sub(r"(?is)<think>.*$", "", text)
     text = re.sub(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1)/(\2)", text)
     text = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"sqrt(\1)", text)
     text = re.sub(r"\\text\s*\{([^{}]*)\}", r"\1", text)
     text = re.sub(r"\\[a-zA-Z]+", " ", text)
     text = re.sub(r"\\\(|\\\)|\\\[|\\\]", " ", text)
-    text = text.replace("$$", " ").replace("$", " ")
-    text = text.replace("```", " ").replace("`", "")
-    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text, flags=re.DOTALL)
-    text = text.replace("**", "")
+    text = text.replace("$$", " ").replace("$", " ").replace("```", " ").replace("`", "")
+    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text, flags=re.DOTALL).replace("**", "")
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
+
 _META_RE = re.compile(
     r"(?i)(в правилах|мои правила|согласно правилам|системн\w*\s+промпт|промпт|"
     r"инструкци\w*\s+(мне|систем)|tool_call)"
 )
+
 
 def filter_meta(text: str) -> str:
     kept = []
@@ -1972,15 +2109,21 @@ def filter_meta(text: str) -> str:
             kept.append(" ".join(good))
     return "\n".join(kept).strip()
 
+
 _FILE_BLOCK_RE = re.compile(r"===FILE:\s*(.+?)\s*===\n(.*?)\n?===END===", re.DOTALL)
 _DOC_BLOCK_RE = re.compile(r"===(?:DOC|PDF):\s*(.+?)\s*===\n?(.*?)\n?===END===", re.DOTALL)
 _TEXTPAGE_RE = re.compile(r"===TEXTPAGE:\s*(.*?)\s*===\n?(.*?)\n?===END===", re.DOTALL)
-_UNSAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_UNSAFE_NAME_RE = re.compile(r"[^0-9A-Za-zА-Яа-яЁё ._()\-]+")
 
-def sanitize_filename(name: str) -> str:
+
+def sanitize_filename(name: str, default_ext: str = ".txt") -> str:
     name = os.path.basename((name or "").strip().replace("\\", "/"))
-    name = _UNSAFE_NAME_RE.sub("_", name).strip("._")
-    return (name or "file.txt")[:80]
+    name = _UNSAFE_NAME_RE.sub("_", name)
+    name = re.sub(r"\s{2,}", " ", name).strip(" ._")
+    if not name:
+        name = "file" + default_ext
+    return name[:100]
+
 
 def extract_agent_files(text: str) -> tuple[str, list[tuple[str, str]]]:
     files: list[tuple[str, str]] = []
@@ -1995,11 +2138,13 @@ def extract_agent_files(text: str) -> tuple[str, list[tuple[str, str]]]:
         return ""
 
     plain = _FILE_BLOCK_RE.sub(repl, text or "")
-    plain = re.sub(r"\n{3,}", "\n\n", plain).strip()
-    return plain, files
+    return re.sub(r"\n{3,}", "\n\n", plain).strip(), files
+
 
 def parse_page_spec(spec: str, total: int) -> list[int]:
     spec = (spec or "").strip().lower()
+    if total <= 0:
+        return []
     if not spec or spec in ("all", "все", "всё", "*", "все страницы"):
         return list(range(total))
     order: list[int] = []
@@ -2009,9 +2154,11 @@ def parse_page_spec(spec: str, total: int) -> list[int]:
         m = re.fullmatch(r"(\d+)\s*[-–:]\s*(\d+)", chunk)
         if m:
             a, b = int(m.group(1)), int(m.group(2))
+            a = max(1, min(a, total))
+            b = max(1, min(b, total))
             step = 1 if b >= a else -1
             for n in range(a, b + step, step):
-                if 1 <= n <= total and n - 1 not in order:
+                if n - 1 not in order:
                     order.append(n - 1)
             continue
         if chunk.isdigit():
@@ -2020,7 +2167,8 @@ def parse_page_spec(spec: str, total: int) -> list[int]:
                 order.append(n - 1)
     return order or list(range(total))
 
-def extract_doc_requests(text: str) -> tuple[str, list[dict]]:
+
+def extract_doc_requests(text: str, total_images: int) -> tuple[str, list[dict]]:
     out: list[dict] = []
 
     def repl(m):
@@ -2030,53 +2178,40 @@ def extract_doc_requests(text: str) -> tuple[str, list[dict]]:
             name_part, spec_part = header.split("|", 1)
         else:
             name_part, spec_part = header, "all"
-        fname = sanitize_filename(name_part.strip())
+        fname = sanitize_filename(name_part.strip(), ".pdf")
         ext = os.path.splitext(fname)[1].lower()
         if ext not in DOC_FORMATS:
-            fname = (fname.rsplit(".", 1)[0] or "document") + ".pdf"
+            fname = os.path.splitext(fname)[0] + ".pdf"
         pages: list[dict] = []
         cursor = 0
         for tm in _TEXTPAGE_RE.finditer(body):
-            before = body[cursor:tm.start()]
-            for idx in parse_page_spec(before, 10_000):
+            for idx in parse_page_spec(body[cursor:tm.start()], total_images):
                 pages.append({"kind": "image", "index": idx})
-            pages.append({
-                "kind": "text",
-                "title": (tm.group(1) or "").strip()[:120],
-                "text": (tm.group(2) or "").strip(),
-            })
+            pages.append({"kind": "text", "title": (tm.group(1) or "").strip()[:120],
+                          "text": (tm.group(2) or "").strip()})
             cursor = tm.end()
         tail = _TEXTPAGE_RE.sub("", body[cursor:]).strip()
         if tail and not re.fullmatch(r"[\d\s,;\-–:]+|all|все|всё|\*", tail, re.IGNORECASE):
             pages.append({"kind": "text", "title": "", "text": tail})
         else:
-            for idx in parse_page_spec(tail or spec_part, 10_000):
+            for idx in parse_page_spec(tail or spec_part, total_images):
                 pages.append({"kind": "image", "index": idx})
         if not pages:
-            for idx in parse_page_spec(spec_part, 10_000):
-                pages.append({"kind": "image", "index": idx})
-        out.append({"name": fname, "spec": spec_part.strip(), "pages": pages})
+            pages = [{"kind": "image", "index": i} for i in range(total_images)]
+        out.append({"name": fname, "pages": pages})
         return ""
 
     plain = _DOC_BLOCK_RE.sub(repl, text or "")
-    plain = re.sub(r"\n{3,}", "\n\n", plain).strip()
-    return plain, out
+    return re.sub(r"\n{3,}", "\n\n", plain).strip(), out
+
 
 DOC_FORMATS = {
-    ".pdf": "PDF",
-    ".docx": "Word",
-    ".xlsx": "Excel",
-    ".pptx": "PowerPoint",
-    ".html": "HTML",
-    ".htm": "HTML",
-    ".txt": "TXT",
-    ".md": "Markdown",
-    ".csv": "CSV",
-    ".json": "JSON",
-    ".zip": "ZIP",
+    ".pdf": "PDF", ".docx": "Word", ".xlsx": "Excel", ".pptx": "PowerPoint",
+    ".html": "HTML", ".htm": "HTML", ".txt": "TXT", ".md": "Markdown",
+    ".csv": "CSV", ".json": "JSON", ".zip": "ZIP",
 }
-
 _DOC_LIB_CACHE: dict[str, bool] = {}
+
 
 def _lib_available(module: str) -> bool:
     if module in _DOC_LIB_CACHE:
@@ -2089,14 +2224,18 @@ def _lib_available(module: str) -> bool:
     _DOC_LIB_CACHE[module] = ok
     return ok
 
+
 def has_docx() -> bool:
     return _lib_available("docx")
+
 
 def has_xlsx() -> bool:
     return _lib_available("openpyxl")
 
+
 def has_pptx() -> bool:
     return _lib_available("pptx")
+
 
 def format_supported(ext: str) -> bool:
     if ext == ".docx":
@@ -2107,19 +2246,18 @@ def format_supported(ext: str) -> bool:
         return has_pptx()
     return ext in DOC_FORMATS
 
+
 def format_install_hint(ext: str) -> str:
-    return {
-        ".docx": "pip install python-docx",
-        ".xlsx": "pip install openpyxl",
-        ".pptx": "pip install python-pptx",
-    }.get(ext, "")
+    return {".docx": "pip install python-docx", ".xlsx": "pip install openpyxl",
+            ".pptx": "pip install python-pptx"}.get(ext, "")
+
 
 _FORMAT_PATTERNS = [
-    (".docx", r"(?i)\b(docx|doc|word|ворд|ворде|вордовск\w*|word-?документ)\b"),
-    (".xlsx", r"(?i)\b(xlsx|xls|excel|эксель|экселе|ексель|таблиц\w*\s+excel)\b"),
+    (".docx", r"(?i)\b(docx|doc|word|ворд\w*|вордовск\w*)\b"),
+    (".xlsx", r"(?i)\b(xlsx|xls|excel|эксел\w*|ексел\w*)\b"),
     (".pptx", r"(?i)\b(pptx|ppt|powerpoint|паверпоинт|поверпоинт|презентац\w*|слайд\w*)\b"),
-    (".pdf", r"(?i)\b(pdf|пдф|pdф)\b|пдф"),
-    (".html", r"(?i)\b(html|htm|веб-?страниц\w*|сайт\w*|лендинг)\b"),
+    (".pdf", r"(?i)\b(pdf|пдф)\b|пдф"),
+    (".html", r"(?i)\b(html|htm|веб-?страниц\w*|лендинг)\b"),
     (".zip", r"(?i)\b(zip|зип|архив\w*)\b"),
     (".csv", r"(?i)\bcsv\b"),
     (".json", r"(?i)\bjson\b"),
@@ -2127,67 +2265,62 @@ _FORMAT_PATTERNS = [
     (".txt", r"(?i)\b(txt|текстов\w+\s+файл\w*|текстов\w+\s+документ\w*)\b"),
 ]
 _DOC_ACTION_RE = re.compile(
-    r"(?i)(сделай|сделать|создай|создать|собери|собрать|собирать|склей|склеить|объедини|объединить|"
-    r"преврати|конвертируй|конвертировать|сохрани|оформи|сверстай|сверстать|экспорт\w*|"
-    r"нужен|нужна|нужно|хочу|давай|заверни|упакуй|в один файл|в документ|в файле|в файл)"
+    r"(?i)(сделай|сделать|создай|создать|собери|собрать|склей|склеить|объедини|объединить|"
+    r"преврати|конвертируй|сохрани|оформи|сверстай|экспорт\w*|нужен|нужна|нужно|хочу|давай|"
+    r"заверни|упакуй|в один файл|в документ|в файле|в файл)"
 )
-_DOC_NOUN_RE = re.compile(
-    r"(?i)(документ\w*|файл\w*|презентац\w*|таблиц\w*|отч[её]т\w*|альбом\w*|книг\w*|слайд\w*)"
-)
+_DOC_NOUN_RE = re.compile(r"(?i)(документ\w*|файл\w*|презентац\w*|таблиц\w*|отч[её]т\w*|альбом\w*|книг\w*|слайд\w*)")
+
 
 def detect_document_format(text: str) -> str | None:
     t = (text or "").strip()
     if not t:
         return None
-    explicit_ext = re.search(r"(?i)\.(pdf|docx|xlsx|pptx|html|htm|zip|csv|json|md|txt)\b", t)
     action = bool(_DOC_ACTION_RE.search(t)) or bool(_DOC_NOUN_RE.search(t)) or len(t) <= 45
-    if explicit_ext and action:
-        ext = "." + explicit_ext.group(1).lower()
+    explicit = re.search(r"(?i)\.(pdf|docx|xlsx|pptx|html|htm|zip|csv|json|md|txt)\b", t)
+    if explicit and action:
+        ext = "." + explicit.group(1).lower()
         return ".html" if ext == ".htm" else ext
     for ext, pattern in _FORMAT_PATTERNS:
         if re.search(pattern, t) and action:
             return ext
     return None
 
-def wants_text_pages(text: str) -> bool:
-    return bool(re.search(
-        r"(?i)(титул|оглавлен|подпис|описан|распозна|перевод|объясн|проанализир|вывод|"
-        r"комментари|аннотац|содержан|текст\s+с\s+картин|ocr|расшифр)",
-        text or "",
-    ))
+
+_RENAME_RE = re.compile(
+    r"(?i)^\s*(переименуй|переименовать|назови|назвать|сохрани\s+как|название|имя\s+файла)\b"
+)
+_QUOTED_RE = re.compile(r"[\"'«“](.+?)[\"'»”]")
+
+
+def parse_rename_request(text: str) -> str | None:
+    t = (text or "").strip()
+    if not _RENAME_RE.search(t):
+        return None
+    m = _QUOTED_RE.search(t)
+    if m:
+        return m.group(1).strip()
+    cleaned = _RENAME_RE.sub("", t).strip()
+    cleaned = re.sub(r"(?i)^(его|её|ее|этот|эту|файл|документ|в|на)\s+", "", cleaned).strip()
+    cleaned = re.sub(r"(?i)^(его|её|ее|в|на)\s+", "", cleaned).strip()
+    return cleaned or None
+
 
 def prepare_image_payload(raw: bytes) -> dict | None:
     try:
         with Image.open(BytesIO(raw)) as src:
             img = ImageOps.exif_transpose(src)
             img.load()
-            
-            # --- HEIC CONVERSION LOGIC ---
-            # Если формат HEIC/HEIF, Pillow (с плагином) его открыл.
-            # Нам нужно сохранить его как JPEG для совместимости с PDF/Docx/Groq.
-            # Но мы сохраняем в максимальном качестве.
-            if img.mode == "RGBA":
-                bg = Image.new("RGB", img.size, (255, 255, 255))
-                bg.paste(img, mask=img.split()[3])
-                img = bg
-            elif img.mode != "RGB":
-                img = img.convert("RGB")
-            
-            store = img.copy()
-            # -----------------------------
-
+            store = normalize_image_mode(img).copy()
         view = store.copy()
         if max(view.size) > NEURO_VISION_SIDE:
             view.thumbnail((NEURO_VISION_SIDE, NEURO_VISION_SIDE), RESAMPLE)
         vbuf = BytesIO()
         view.save(vbuf, "JPEG", quality=85, optimize=True)
-        return {
-            "store": store, # Оригинальный размер, но уже в RGB (из HEIC конвертирован неявно при копировании)
-            "b64": base64.b64encode(vbuf.getvalue()).decode("utf-8"),
-            "size": store.size,
-        }
+        return {"store": store, "b64": base64.b64encode(vbuf.getvalue()).decode("utf-8"), "size": store.size}
     except Exception:
         return None
+
 
 def load_doc_image(store: Image.Image) -> Image.Image | None:
     try:
@@ -2198,11 +2331,13 @@ def load_doc_image(store: Image.Image) -> Image.Image | None:
     except Exception:
         return None
 
-def jpeg_stream(img: Image.Image, quality: int = 90) -> BytesIO:
+
+def jpeg_stream(img: Image.Image, quality: int = 92) -> BytesIO:
     buf = BytesIO()
-    img.save(buf, "JPEG", quality=quality, optimize=True)
+    normalize_image_mode(img).save(buf, "JPEG", quality=quality, optimize=True)
     buf.seek(0)
     return buf
+
 
 def render_text_page(title: str, body: str) -> Image.Image:
     width, height = 1240, 1754
@@ -2216,9 +2351,8 @@ def render_text_page(title: str, body: str) -> Image.Image:
         for line in wrap_text(draw, title, tfont, max_w)[:4]:
             draw.text((margin, y), line, font=tfont, fill=(20, 20, 20))
             y += 60
-        y += 10
-        draw.line([(margin, y), (width - margin, y)], fill=(180, 180, 180), width=2)
-        y += 34
+        draw.line([(margin, y + 10), (width - margin, y + 10)], fill=(180, 180, 180), width=2)
+        y += 44
     font = get_text_font(DOC_TEXT_FONT_SIZE)
     line_h = int(DOC_TEXT_FONT_SIZE * 1.45)
     for paragraph in (body or "").splitlines():
@@ -2231,6 +2365,7 @@ def render_text_page(title: str, body: str) -> Image.Image:
             draw.text((margin, y), line, font=font, fill=(25, 25, 25))
             y += line_h
     return img
+
 
 def collect_pages(pages: list[dict], images: list[dict]) -> tuple[list[dict], int]:
     resolved: list[dict] = []
@@ -2246,6 +2381,7 @@ def collect_pages(pages: list[dict], images: list[dict]) -> tuple[list[dict], in
             skipped += 1
     return resolved, skipped
 
+
 def build_pdf(pages: list[dict], images: list[dict]) -> bytes:
     prepared: list[Image.Image] = []
     try:
@@ -2259,11 +2395,9 @@ def build_pdf(pages: list[dict], images: list[dict]) -> bytes:
         if not prepared:
             raise ValueError("нет пригодных страниц")
         buf = BytesIO()
-        prepared[0].save(
-            buf, "PDF", save_all=True, append_images=prepared[1:],
-            resolution=PDF_DPI, quality=PDF_JPEG_QUALITY,
-            title="Memofey document", producer="Memofey",
-        )
+        prepared[0].save(buf, "PDF", save_all=True, append_images=prepared[1:],
+                         resolution=PDF_DPI, quality=PDF_JPEG_QUALITY,
+                         title="Memofey document", producer="Memofey")
         return buf.getvalue()
     finally:
         for im in prepared:
@@ -2272,12 +2406,12 @@ def build_pdf(pages: list[dict], images: list[dict]) -> bytes:
             except Exception:
                 pass
 
+
 def build_docx(pages: list[dict], images: list[dict]) -> bytes:
     from docx import Document
     from docx.shared import Inches
 
     document = Document()
-    usable = 6.3
     added = 0
     for page in pages:
         if page["kind"] == "text":
@@ -2290,14 +2424,13 @@ def build_docx(pages: list[dict], images: list[dict]) -> bytes:
         img = load_doc_image(images[page["index"]]["store"])
         if img is None:
             continue
-        stream = jpeg_stream(img)
+        stream = jpeg_stream(img, PDF_JPEG_QUALITY)
         try:
-            width, height = img.size
-            if width >= height:
-                document.add_picture(stream, width=Inches(usable))
+            w, h = img.size
+            if w >= h:
+                document.add_picture(stream, width=Inches(6.3))
             else:
                 document.add_picture(stream, height=Inches(8.4))
-            document.add_paragraph(images[page["index"]]["name"])
             added += 1
         finally:
             stream.close()
@@ -2308,16 +2441,16 @@ def build_docx(pages: list[dict], images: list[dict]) -> bytes:
     document.save(buf)
     return buf.getvalue()
 
+
 def build_xlsx(pages: list[dict], images: list[dict]) -> bytes:
     from openpyxl import Workbook
     from openpyxl.drawing.image import Image as XLImage
-    from openpyxl.utils import get_column_letter
 
     wb = Workbook()
     ws = wb.active
     ws.title = "Document"
-    ws.column_dimensions["A"].width = 28
-    ws.column_dimensions["B"].width = 90
+    ws.column_dimensions["A"].width = 30
+    ws.column_dimensions["B"].width = 120
     row = 1
     added = 0
     streams: list[BytesIO] = []
@@ -2336,8 +2469,8 @@ def build_xlsx(pages: list[dict], images: list[dict]) -> bytes:
             img = load_doc_image(images[page["index"]]["store"])
             if img is None:
                 continue
-            img.thumbnail((900, 900), RESAMPLE)
-            stream = jpeg_stream(img, 85)
+            img.thumbnail((1400, 1400), RESAMPLE)
+            stream = jpeg_stream(img, 90)
             streams.append(stream)
             xl_img = XLImage(stream)
             xl_img.width, xl_img.height = img.size
@@ -2351,8 +2484,6 @@ def build_xlsx(pages: list[dict], images: list[dict]) -> bytes:
             img.close()
         if not added:
             raise ValueError("нет пригодных страниц")
-        for col in range(1, 3):
-            ws.column_dimensions[get_column_letter(col)].width = 28 if col == 1 else 120
         buf = BytesIO()
         wb.save(buf)
         return buf.getvalue()
@@ -2362,6 +2493,7 @@ def build_xlsx(pages: list[dict], images: list[dict]) -> bytes:
                 stream.close()
             except Exception:
                 pass
+
 
 def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
     from pptx import Presentation
@@ -2400,16 +2532,13 @@ def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
         img = load_doc_image(images[page["index"]]["store"])
         if img is None:
             continue
-        stream = jpeg_stream(img)
+        stream = jpeg_stream(img, PDF_JPEG_QUALITY)
         try:
             iw, ih = img.size
-            avail_w = sw - Inches(0.8)
-            avail_h = sh - Inches(0.8)
-            scale = min(avail_w / iw, avail_h / ih)
+            scale = min((sw - Inches(0.8)) / iw, (sh - Inches(0.8)) / ih)
             new_w, new_h = int(iw * scale), int(ih * scale)
-            left = int((sw - new_w) / 2)
-            top = int((sh - new_h) / 2)
-            slide.shapes.add_picture(stream, left, top, width=new_w, height=new_h)
+            slide.shapes.add_picture(stream, int((sw - new_w) / 2), int((sh - new_h) / 2),
+                                     width=new_w, height=new_h)
             added += 1
         finally:
             stream.close()
@@ -2420,19 +2549,16 @@ def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
     prs.save(buf)
     return buf.getvalue()
 
+
 def html_escape(text: str) -> str:
-    return (
-        (text or "")
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
+    return ((text or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
 
 def build_html(pages: list[dict], images: list[dict], title: str) -> bytes:
     parts = [
-        "<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\">",
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+        '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width,initial-scale=1">',
         f"<title>{html_escape(title)}</title><style>",
         "body{margin:0;background:#111;color:#eee;font-family:Segoe UI,Arial,sans-serif}",
         "main{max-width:1100px;margin:0 auto;padding:24px}",
@@ -2440,8 +2566,7 @@ def build_html(pages: list[dict], images: list[dict], title: str) -> bytes:
         "img{max-width:100%;height:auto;display:block;margin:0 auto;border-radius:10px}",
         "h1{font-size:28px}h2{font-size:22px;margin:0 0 12px}",
         "p{line-height:1.55;white-space:pre-wrap}small{color:#999;display:block;margin-top:10px}",
-        "</style></head><body><main>",
-        f"<h1>{html_escape(title)}</h1>",
+        "</style></head><body><main>", f"<h1>{html_escape(title)}</h1>",
     ]
     added = 0
     for page in pages:
@@ -2455,11 +2580,12 @@ def build_html(pages: list[dict], images: list[dict], title: str) -> bytes:
         img = load_doc_image(images[page["index"]]["store"])
         if img is None:
             continue
-        stream = jpeg_stream(img, 86)
+        stream = jpeg_stream(img, 90)
         try:
             b64 = base64.b64encode(stream.getvalue()).decode("ascii")
             name = html_escape(images[page["index"]]["name"])
-            parts.append(f"<section><img src=\"data:image/jpeg;base64,{b64}\" alt=\"{name}\"><small>{name}</small></section>")
+            parts.append(f'<section><img src="data:image/jpeg;base64,{b64}" alt="{name}">'
+                         f"<small>{name}</small></section>")
             added += 1
         finally:
             stream.close()
@@ -2468,6 +2594,7 @@ def build_html(pages: list[dict], images: list[dict], title: str) -> bytes:
         raise ValueError("нет содержимого")
     parts.append("</main></body></html>")
     return "".join(parts).encode("utf-8")
+
 
 def build_plain(pages: list[dict], images: list[dict], ext: str) -> bytes:
     chunks: list[str] = []
@@ -2480,13 +2607,11 @@ def build_plain(pages: list[dict], images: list[dict], ext: str) -> bytes:
             continue
         counter += 1
         name = images[page["index"]]["name"]
-        if ext == ".md":
-            chunks.append(f"![{name}]({name})")
-        else:
-            chunks.append(f"[Изображение {counter}: {name}]")
+        chunks.append(f"![{name}]({name})" if ext == ".md" else f"[Изображение {counter}: {name}]")
     if not chunks:
         raise ValueError("нет содержимого")
     return "\n\n".join(chunks).encode("utf-8")
+
 
 def build_csv(pages: list[dict], images: list[dict]) -> bytes:
     rows: list[list[str]] = [["type", "title_or_name", "content"]]
@@ -2498,9 +2623,9 @@ def build_csv(pages: list[dict], images: list[dict]) -> bytes:
     if len(rows) <= 1:
         raise ValueError("нет содержимого")
     sio = io.StringIO(newline="")
-    writer = csv_mod.writer(sio, delimiter=";")
-    writer.writerows(rows)
+    csv_mod.writer(sio, delimiter=";").writerows(rows)
     return sio.getvalue().encode("utf-8-sig")
+
 
 def build_json_doc(pages: list[dict], images: list[dict]) -> bytes:
     items = []
@@ -2512,6 +2637,7 @@ def build_json_doc(pages: list[dict], images: list[dict]) -> bytes:
     if not items:
         raise ValueError("нет содержимого")
     return json.dumps({"pages": items}, ensure_ascii=False, indent=2).encode("utf-8")
+
 
 def build_zip(pages: list[dict], images: list[dict]) -> bytes:
     buf = BytesIO()
@@ -2526,15 +2652,15 @@ def build_zip(pages: list[dict], images: list[dict]) -> bytes:
                 text_parts.append(page.get("text") or "")
                 continue
             item = images[page["index"]]
-            name = sanitize_filename(item["name"]) or f"image_{count + 1}.jpg"
+            name = sanitize_filename(item["name"], ".jpg")
             base, ext = os.path.splitext(name)
-            candidate = name
-            n = 1
+            candidate, n = name, 1
             while candidate in used:
                 n += 1
                 candidate = f"{base}_{n}{ext or '.jpg'}"
             used.add(candidate)
-            stream = jpeg_stream(load_doc_image(item["store"]) or item["store"], 90)
+            img = load_doc_image(item["store"]) or item["store"]
+            stream = jpeg_stream(img, PDF_JPEG_QUALITY)
             try:
                 zf.writestr(candidate, stream.getvalue())
             finally:
@@ -2546,6 +2672,7 @@ def build_zip(pages: list[dict], images: list[dict]) -> bytes:
     if not count:
         raise ValueError("нет содержимого")
     return buf.getvalue()
+
 
 def build_document(ext: str, pages: list[dict], images: list[dict], title: str) -> bytes:
     if ext == ".pdf":
@@ -2568,37 +2695,28 @@ def build_document(ext: str, pages: list[dict], images: list[dict], title: str) 
         return build_zip(pages, images)
     raise ValueError(f"формат {ext} не поддерживается")
 
+
 def document_mime(ext: str) -> str:
     return {
         ".pdf": "application/pdf",
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        ".html": "text/html",
-        ".htm": "text/html",
-        ".txt": "text/plain",
-        ".md": "text/markdown",
-        ".csv": "text/csv",
-        ".json": "application/json",
-        ".zip": "application/zip",
+        ".html": "text/html", ".htm": "text/html", ".txt": "text/plain", ".md": "text/markdown",
+        ".csv": "text/csv", ".json": "application/json", ".zip": "application/zip",
     }.get(ext, "application/octet-stream")
+
 
 async def deliver_document(context, chat_id: int, name: str, data: bytes, pages: int, note: str = "") -> bool:
     if len(data) > TELEGRAM_FILE_LIMIT:
         try:
-            await context.bot.send_message(
-                chat_id,
-                "❌ Файл больше 49 МБ. Уменьши количество изображений или выбери другой формат.",
-            )
+            await context.bot.send_message(chat_id, "❌ Файл больше 49 МБ. Уменьши число изображений или смени формат.")
         except TelegramError:
             pass
         return False
     ext = os.path.splitext(name)[1].lower()
-    link = None
-    if SUPABASE_ENABLED:
-        link = await sb_upload(f"agent/{chat_id}/{uuid.uuid4().hex[:8]}_{name}", data, document_mime(ext))
-    label = DOC_FORMATS.get(ext, "Файл")
-    caption = f"📄 {name} · {label} · страниц: {pages} · {len(data) // 1024} КБ"
+    link = await sb_upload(f"agent/{chat_id}/{uuid.uuid4().hex[:8]}_{name}", data, document_mime(ext))
+    caption = f"📄 {name} · {DOC_FORMATS.get(ext, 'Файл')} · страниц: {pages} · {len(data) // 1024} КБ"
     if note:
         caption += f"\n{note}"
     if link:
@@ -2625,30 +2743,27 @@ async def deliver_document(context, chat_id: int, name: str, data: bytes, pages:
     finally:
         bio.close()
 
-async def assemble_document(context, chat_id: int, name: str, pages: list[dict],
-                            images: list[dict], status=None) -> tuple[bool, str]:
+
+async def assemble_document(context, chat_id: int, user_id: int, neuro_chat: str, name: str,
+                            pages: list[dict], images: list[dict], status=None) -> tuple[bool, str]:
     ext = os.path.splitext(name)[1].lower()
     if ext not in DOC_FORMATS:
         ext = ".pdf"
         name = os.path.splitext(name)[0] + ext
     if not format_supported(ext):
-        hint = format_install_hint(ext)
-        fallback = ".pdf"
         try:
             if status is not None:
-                await status.edit_text(
-                    f"⚠️ Для {ext} нужна библиотека ({hint}). Собираю PDF вместо этого."
-                )
+                await status.edit_text(f"⚠️ Для {ext} нужна библиотека ({format_install_hint(ext)}). Собираю PDF.")
         except TelegramError:
             pass
-        ext = fallback
+        ext = ".pdf"
         name = os.path.splitext(name)[0] + ext
     resolved, skipped = collect_pages(pages, images)
     if not resolved:
         resolved = [{"kind": "image", "index": i} for i in range(len(images))]
     note = f"Пропущено страниц: {skipped}. " if skipped else ""
     if len(pages) > DOC_MAX_PAGES:
-        note += f"Обрезано до {DOC_MAX_PAGES} страниц. "
+        note += f"Обрезано до {DOC_MAX_PAGES} страниц."
     title = os.path.splitext(name)[0].replace("_", " ")
     try:
         data = await asyncio.to_thread(build_document, ext, resolved, images, title)
@@ -2663,12 +2778,16 @@ async def assemble_document(context, chat_id: int, name: str, pages: list[dict],
             pass
         return False, message
     ok = await deliver_document(context, chat_id, name, data, len(resolved), note.strip())
+    if ok:
+        await asyncio.to_thread(ctx_set_last_document, user_id, neuro_chat, name, data, len(resolved))
     return ok, f"{name} ({len(resolved)} стр.)"
 
-async def auto_build_document(context, chat_id: int, ext: str, user_text: str, status=None) -> tuple[bool, str]:
-    images = context_images(chat_id)
+
+async def auto_build_document(context, chat_id: int, user_id: int, neuro_chat: str, ext: str,
+                              user_text: str, status=None) -> tuple[bool, str]:
+    images = await asyncio.to_thread(ctx_images, user_id, neuro_chat)
     if not images:
-        text = "📄 Сначала пришли картинки в этот чат Нейрофея, затем повтори запрос."
+        text = "📄 Сначала пришли картинки в этот чат, затем повтори запрос."
         try:
             if status is not None:
                 await status.edit_text(text)
@@ -2677,46 +2796,20 @@ async def auto_build_document(context, chat_id: int, ext: str, user_text: str, s
         except TelegramError:
             pass
         return False, text
-    if status is None:
-        try:
-            status = await context.bot.send_message(
-                chat_id, f"📄 Собираю {DOC_FORMATS.get(ext, ext)} из {len(images)} изображений…"
-            )
-        except TelegramError:
-            status = None
-    else:
-        try:
-            await status.edit_text(f"📄 Собираю {DOC_FORMATS.get(ext, ext)} из {len(images)} изображений…")
-        except TelegramError:
-            pass
-    name_match = re.search(r"(?i)([A-Za-z0-9_\-]{2,40})" + re.escape(ext) + r"\b", user_text or "")
-    base = name_match.group(1) if name_match else "document"
-    name = sanitize_filename(base + ext)
+    label = DOC_FORMATS.get(ext, ext)
+    try:
+        if status is None:
+            status = await context.bot.send_message(chat_id, f"📄 Собираю {label} из {len(images)} изображений…")
+        else:
+            await status.edit_text(f"📄 Собираю {label} из {len(images)} изображений…")
+    except TelegramError:
+        pass
+    name_match = re.search(r"([0-9A-Za-zА-Яа-яЁё _\-]{2,60})" + re.escape(ext), user_text or "", re.IGNORECASE)
+    base = name_match.group(1).strip() if name_match else "document"
+    name = sanitize_filename(base + ext, ext)
     pages = [{"kind": "image", "index": i} for i in range(len(images))]
-    return await assemble_document(context, chat_id, name, pages, images, status)
+    return await assemble_document(context, chat_id, user_id, neuro_chat, name, pages, images, status)
 
-async def handle_doc_requests(context, chat_id: int, reqs: list[dict], status) -> list[str]:
-    images = context_images(chat_id)
-    delivered: list[str] = []
-    for req in reqs[:4]:
-        if not images:
-            try:
-                await context.bot.send_message(
-                    chat_id,
-                    "📄 Для документа нужны картинки в контексте. Пришли фото и повтори запрос.",
-                    reply_markup=NEURO_KB,
-                )
-            except TelegramError:
-                pass
-            break
-        try:
-            await status.edit_text(f"📄 Собираю {req['name']}…")
-        except TelegramError:
-            pass
-        ok, info = await assemble_document(context, chat_id, req["name"], req.get("pages") or [], images, status)
-        if ok:
-            delivered.append(info)
-    return delivered
 
 def _stream_worker(cfg: dict, payload: dict, queue: asyncio.Queue, loop, stop: threading.Event) -> None:
     def put(item) -> None:
@@ -2725,29 +2818,22 @@ def _stream_worker(cfg: dict, payload: dict, queue: asyncio.Queue, loop, stop: t
         except RuntimeError:
             pass
 
-    headers = {
-        "Authorization": f"Bearer {cfg['key']}",
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-        **HTTP_HEADERS,
-    }
+    headers = {"Authorization": f"Bearer {cfg['key']}", "Content-Type": "application/json",
+               "Accept": "text/event-stream", **HTTP_HEADERS}
     parts: list[str] = []
     reasoning_chars = 0
     usage: dict | None = None
     try:
-        with SESSION.post(
-            cfg["url"], headers=headers, json=payload, stream=True,
-            timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
-        ) as resp:
+        with SESSION.post(cfg["url"], headers=headers, json=payload, stream=True,
+                          timeout=(CONNECT_TIMEOUT, READ_TIMEOUT)) as resp:
             if resp.status_code != 200:
                 try:
                     err = resp.json().get("error", {})
                     msg = err.get("message") if isinstance(err, dict) else str(err)
                 except ValueError:
                     msg = resp.text[:200]
-                retryable = resp.status_code == 429 or resp.status_code >= 500
                 put({"type": "error", "message": f"HTTP {resp.status_code}: {str(msg)[:180]}",
-                     "status": resp.status_code, "retryable": retryable})
+                     "status": resp.status_code, "retryable": resp.status_code == 429 or resp.status_code >= 500})
                 return
             for raw_bytes in resp.iter_lines():
                 if stop.is_set():
@@ -2788,8 +2874,9 @@ def _stream_worker(cfg: dict, payload: dict, queue: asyncio.Queue, loop, stop: t
     except Exception as exc:
         put({"type": "error", "message": str(exc)[:150], "status": 0, "retryable": False})
 
+
 async def llm_stream_chat(cfg: dict, messages: list, temperature: float, max_tokens: int,
-                          thinking: bool, on_delta=None) -> dict:
+                          thinking: bool, on_delta=None, user_id: int | None = None) -> dict:
     if not cfg["key"]:
         env = "APILSIN_API_KEY" if cfg["provider"] == "apilsin" else "GROQ_API_KEY"
         return {"content": "", "error": f"Не задан {env}."}
@@ -2802,8 +2889,7 @@ async def llm_stream_chat(cfg: dict, messages: list, temperature: float, max_tok
         stop = threading.Event()
         worker = asyncio.create_task(asyncio.to_thread(_stream_worker, cfg, dict(payload), queue, loop, stop))
         acc: list[str] = []
-        error_item = None
-        done_item = None
+        error_item = done_item = None
         while True:
             item = await queue.get()
             kind = item.get("type")
@@ -2837,12 +2923,9 @@ async def llm_stream_chat(cfg: dict, messages: list, temperature: float, max_tok
                     tout = estimate_tokens(text) + (done_item.get("reasoning_chars", 0) // 3)
                 if treas and tout < treas:
                     tout = treas
-                record_usage(cfg["provider"], cfg["model"], tin, tout, treas, estimated)
-                return {
-                    "content": text, "error": None,
-                    "tokens_in": tin, "tokens_out": tout, "tokens_reason": treas,
-                    "estimated": estimated, "elapsed": elapsed,
-                }
+                record_usage(cfg["provider"], cfg["model"], tin, tout, treas, estimated, user_id)
+                return {"content": text, "error": None, "tokens_in": tin, "tokens_out": tout,
+                        "tokens_reason": treas, "estimated": estimated, "elapsed": elapsed}
             last_error = "Модель вернула пустой ответ."
             if attempt < 2:
                 await asyncio.sleep(1.5)
@@ -2866,15 +2949,12 @@ async def llm_stream_chat(cfg: dict, messages: list, temperature: float, max_tok
         return {"content": "", "error": last_error}
     return {"content": "", "error": last_error}
 
+
 def _tavily_search_sync(query: str) -> dict:
     if not TAVILY_API_KEY:
         return {"error": "Не задан TAVILY_API_KEY."}
-    payload = {
-        "query": query[:400],
-        "max_results": SEARCH_MAX_RESULTS,
-        "search_depth": SEARCH_DEPTH,
-        "include_answer": False,
-    }
+    payload = {"query": query[:400], "max_results": SEARCH_MAX_RESULTS,
+               "search_depth": SEARCH_DEPTH, "include_answer": False}
     headers = {"Authorization": f"Bearer {TAVILY_API_KEY}", "Content-Type": "application/json", **HTTP_HEADERS}
     last_error = "Tavily недоступен."
     for attempt in range(2):
@@ -2892,13 +2972,9 @@ def _tavily_search_sync(query: str) -> dict:
                 data = resp.json()
             except ValueError:
                 return {"error": "Tavily вернул некорректный ответ."}
-            results = []
-            for row in (data.get("results") or [])[:SEARCH_MAX_RESULTS]:
-                results.append({
-                    "title": str(row.get("title") or "")[:200],
-                    "url": str(row.get("url") or "")[:300],
-                    "content": str(row.get("content") or "")[:SEARCH_SNIPPET_LEN],
-                })
+            results = [{"title": str(r.get("title") or "")[:200], "url": str(r.get("url") or "")[:300],
+                        "content": str(r.get("content") or "")[:SEARCH_SNIPPET_LEN]}
+                       for r in (data.get("results") or [])[:SEARCH_MAX_RESULTS]]
             return {"results": results, "answer": str(data.get("answer") or "")[:500]}
         if resp.status_code in (401, 403):
             return {"error": f"Ключ Tavily отклонён (HTTP {resp.status_code})."}
@@ -2911,20 +2987,10 @@ def _tavily_search_sync(query: str) -> dict:
         return {"error": last_error}
     return {"error": last_error}
 
+
 async def tavily_search(query: str) -> dict:
     return await asyncio.to_thread(_tavily_search_sync, query)
 
-def _collect_tool_calls(acc: dict) -> list:
-    calls = []
-    for idx in sorted(acc):
-        item = acc[idx]
-        if item.get("name"):
-            calls.append({
-                "id": item.get("id") or f"call_{idx}",
-                "type": "function",
-                "function": {"name": item["name"], "arguments": item.get("arguments") or "{}"},
-            })
-    return calls
 
 def _tool_worker(cfg: dict, payload: dict, queue: asyncio.Queue, loop, stop: threading.Event) -> None:
     def put(item) -> None:
@@ -2934,7 +3000,6 @@ def _tool_worker(cfg: dict, payload: dict, queue: asyncio.Queue, loop, stop: thr
             pass
 
     headers = {"Authorization": f"Bearer {cfg['key']}", "Content-Type": "application/json", **HTTP_HEADERS}
-    tool_acc: dict[int, dict] = {}
     try:
         with SESSION.post(cfg["url"], headers=headers, json=payload,
                           timeout=(CONNECT_TIMEOUT, READ_TIMEOUT)) as resp:
@@ -2948,23 +3013,25 @@ def _tool_worker(cfg: dict, payload: dict, queue: asyncio.Queue, loop, stop: thr
                      "status": resp.status_code})
                 return
             data = resp.json()
-            usage = data.get("usage") or {}
             choice = (data.get("choices") or [{}])[0]
             message = choice.get("message") or {}
-            content = message.get("content") or ""
-            reasoning_chars = len(message.get("reasoning_content") or message.get("reasoning") or "")
+            calls = []
             for i, tc in enumerate(message.get("tool_calls") or []):
                 fn = tc.get("function") or {}
-                tool_acc[i] = {"id": tc.get("id"), "name": fn.get("name"), "arguments": fn.get("arguments") or ""}
-            put({"type": "done", "text": content, "usage": usage,
-                 "reasoning_chars": reasoning_chars, "finish_reason": choice.get("finish_reason"),
-                 "tool_calls": _collect_tool_calls(tool_acc)})
+                if fn.get("name"):
+                    calls.append({"id": tc.get("id") or f"call_{i}", "type": "function",
+                                  "function": {"name": fn["name"], "arguments": fn.get("arguments") or "{}"}})
+            put({"type": "done", "text": message.get("content") or "", "usage": data.get("usage") or {},
+                 "reasoning_chars": len(message.get("reasoning_content") or message.get("reasoning") or ""),
+                 "tool_calls": calls})
     except requests.exceptions.RequestException as exc:
         put({"type": "error", "message": f"Сеть: {str(exc)[:150]}", "status": 0})
     except Exception as exc:
         put({"type": "error", "message": str(exc)[:150], "status": 0})
 
-async def llm_chat_tools(cfg: dict, messages: list, temperature: float, max_tokens: int, thinking: bool) -> dict:
+
+async def llm_chat_tools(cfg: dict, messages: list, temperature: float, max_tokens: int,
+                         thinking: bool, user_id: int | None = None) -> dict:
     payload = _build_payload(cfg, messages, temperature, max_tokens, thinking, stream=False)
     payload["tools"] = [SEARCH_TOOL]
     payload["tool_choice"] = "auto"
@@ -2989,18 +3056,16 @@ async def llm_chat_tools(cfg: dict, messages: list, temperature: float, max_toke
             if estimated:
                 tin = messages_token_estimate(messages)
                 tout = estimate_tokens(text) + (item.get("reasoning_chars", 0) // 3)
-            record_usage(cfg["provider"], cfg["model"], tin, tout, treas, estimated)
-            return {
-                "content": text, "tool_calls": item.get("tool_calls") or [],
-                "tokens_in": tin, "tokens_out": tout, "tokens_reason": treas,
-                "estimated": estimated, "elapsed": time.monotonic() - started, "error": None,
-            }
+            record_usage(cfg["provider"], cfg["model"], tin, tout, treas, estimated, user_id)
+            return {"content": text, "tool_calls": item.get("tool_calls") or [], "tokens_in": tin,
+                    "tokens_out": tout, "tokens_reason": treas, "estimated": estimated,
+                    "elapsed": time.monotonic() - started, "error": None}
         status = int(item.get("status") or 0)
         last_error = str(item.get("message") or "сбой запроса")
         low = last_error.lower()
         if status == 400:
             if "tool" in low:
-                return {"error": "Модель не поддерживает поиск (tools). Выбери другую модель или выключи 🌐.", "no_tools": True}
+                return {"error": "Модель не поддерживает поиск (tools).", "no_tools": True}
             if attempt < 2 and _degrade_payload(payload, low):
                 continue
             return {"error": last_error}
@@ -3012,9 +3077,10 @@ async def llm_chat_tools(cfg: dict, messages: list, temperature: float, max_toke
         return {"error": last_error}
     return {"error": last_error}
 
-async def neuro_run(context, chat_id: int, ud: dict, cfg: dict, settings: dict,
-                    messages: list, max_tokens: int, agent_mode: bool, status) -> dict:
-    search_on = bool(settings.get("search")) and bool(TAVILY_API_KEY) and is_admin(chat_id)
+
+async def neuro_run(cfg: dict, settings: dict, messages: list, max_tokens: int,
+                    agent_mode: bool, status, user_id: int) -> dict:
+    search_on = bool(settings.get("search")) and bool(TAVILY_API_KEY) and is_admin(user_id)
     totals = {"tokens_in": 0, "tokens_out": 0, "tokens_reason": 0, "elapsed": 0.0, "estimated": False}
     sources: list[str] = []
     state = {"last_edit": 0.0, "last_len": 0}
@@ -3050,15 +3116,15 @@ async def neuro_run(context, chat_id: int, ud: dict, cfg: dict, settings: dict,
     for round_no in range(SEARCH_MAX_ROUNDS + 1):
         use_tools = search_on and round_no < SEARCH_MAX_ROUNDS
         if use_tools:
-            res = await llm_chat_tools(cfg, work, float(settings["temperature"]), max_tokens, bool(settings["thinking"]))
+            res = await llm_chat_tools(cfg, work, float(settings["temperature"]), max_tokens,
+                                       bool(settings["thinking"]), user_id)
             if res.get("no_tools"):
-                search_on = False
-                use_tools = False
+                search_on = use_tools = False
             elif res.get("error"):
                 return {"content": "", "error": res["error"], **totals}
         if not use_tools:
             res = await llm_stream_chat(cfg, work, float(settings["temperature"]), max_tokens,
-                                        bool(settings["thinking"]), on_delta=on_delta)
+                                        bool(settings["thinking"]), on_delta, user_id)
             if res.get("error") and not res.get("content"):
                 return {"content": "", "error": res["error"], **totals}
             accumulate(res)
@@ -3087,11 +3153,13 @@ async def neuro_run(context, chat_id: int, ud: dict, cfg: dict, settings: dict,
                             sources.append(row["url"])
                     tool_content = json.dumps(search_res, ensure_ascii=False)
                 else:
-                    tool_content = json.dumps({"error": search_res.get("error") or "Ничего не найдено."}, ensure_ascii=False)
+                    tool_content = json.dumps({"error": search_res.get("error") or "Ничего не найдено."},
+                                              ensure_ascii=False)
             else:
                 tool_content = json.dumps({"error": "Неизвестный инструмент."}, ensure_ascii=False)
             work.append({"role": "tool", "tool_call_id": tc.get("id"), "content": tool_content})
     return {"content": "", "error": "Превышен лимит шагов поиска.", **totals}
+
 
 def message_image_refs(message) -> list[tuple[str, str]]:
     refs: list[tuple[str, str]] = []
@@ -3102,17 +3170,16 @@ def message_image_refs(message) -> list[tuple[str, str]]:
     if doc:
         mime = (getattr(doc, "mime_type", "") or "").lower()
         name = (getattr(doc, "file_name", "") or "").lower()
-        ext = os.path.splitext(name)[1]
-        # Проверка на картинки, включая HEIC
-        if mime.startswith("image/") or ext in IMAGE_DOC_EXTS:
+        if mime.startswith("image/") or os.path.splitext(name)[1] in IMAGE_DOC_EXTS:
             refs.append((doc.file_id, getattr(doc, "file_name", "") or "image.jpg"))
     return refs
+
 
 async def collect_message_images(context, messages: list) -> list[dict]:
     out: list[dict] = []
     for msg in messages:
         for file_id, raw_name in message_image_refs(msg):
-            if len(out) >= NEURO_IMAGE_MAX:
+            if len(out) >= DOC_MAX_PAGES:
                 return out
             try:
                 file = await context.bot.get_file(file_id)
@@ -3124,19 +3191,14 @@ async def collect_message_images(context, messages: list) -> list[dict]:
             prepared = await asyncio.to_thread(prepare_image_payload, raw)
             if not prepared:
                 continue
-            base = sanitize_filename(raw_name if raw_name != "photo" else f"photo_{uuid.uuid4().hex[:6]}.jpg")
-            # Если имя было .heic, меняем расширение на .jpg, так как мы сконвертировали
+            base = sanitize_filename(raw_name if raw_name != "photo" else f"photo_{uuid.uuid4().hex[:6]}.jpg", ".jpg")
             if base.lower().endswith((".heic", ".heif")):
                 base = os.path.splitext(base)[0] + ".jpg"
             if not os.path.splitext(base)[1]:
                 base += ".jpg"
-            out.append({
-                "name": base,
-                "b64": prepared["b64"],
-                "store": prepared["store"],
-                "size": prepared["size"],
-            })
+            out.append({"name": base, "b64": prepared["b64"], "store": prepared["store"], "size": prepared["size"]})
     return out
+
 
 def is_code_document(doc) -> bool:
     if not doc:
@@ -3148,13 +3210,12 @@ def is_code_document(doc) -> bool:
         return False
     if ext in CODE_FILE_EXTS:
         return True
-    if mime.startswith("text/") or mime in (
+    return mime.startswith("text/") or mime in (
         "application/json", "application/javascript", "application/x-javascript",
         "application/xml", "application/x-python", "application/x-python-code",
         "application/x-sh", "application/sql",
-    ):
-        return True
-    return False
+    )
+
 
 def decode_code_bytes(raw: bytes) -> str:
     for enc in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
@@ -3163,6 +3224,7 @@ def decode_code_bytes(raw: bytes) -> str:
         except (UnicodeDecodeError, LookupError):
             continue
     return raw.decode("utf-8", errors="replace")
+
 
 async def neuro_code_file(context, message) -> dict | None:
     doc = getattr(message, "document", None)
@@ -3180,15 +3242,15 @@ async def neuro_code_file(context, message) -> dict | None:
     if len(raw) > CODE_FILE_MAX_BYTES:
         return {"error": f"Файл слишком большой. Максимум {CODE_FILE_MAX_BYTES // 1024} КБ."}
     if b"\x00" in raw[:4096]:
-        return {"error": "Файл бинарный, а не текстовый. Пришли код как текстовый файл (.py, .html, .js, .txt и т.п.)."}
+        return {"error": "Файл бинарный. Пришли код текстовым файлом (.py, .html, .js, .txt)."}
     text = decode_code_bytes(raw).replace("\r\n", "\n").replace("\r", "\n")
-    truncated = False
-    if len(text) > CODE_TEXT_LIMIT:
+    truncated = len(text) > CODE_TEXT_LIMIT
+    if truncated:
         text = text[:CODE_TEXT_LIMIT]
-        truncated = True
     if not text.strip():
         return {"error": "Файл пустой."}
     return {"name": fname, "text": text, "truncated": truncated}
+
 
 def usage_footer(result: dict, cfg: dict) -> str:
     tin = int(result.get("tokens_in") or 0)
@@ -3202,14 +3264,11 @@ def usage_footer(result: dict, cfg: dict) -> str:
     cost_part = f" · {cost:.4f} ₽" if cost is not None else ""
     return f"{mark}📊 {tin + tout} ток. (вход {tin}{reason_part}, выход {tout}) · {tps:.1f} ток/с{cost_part}"
 
+
 async def deliver_agent_files(context, chat_id: int, files: list[tuple[str, str]]) -> None:
     for fname, body in files[:8]:
-        data = body.encode("utf-8")
-        if len(data) > SUPABASE_MAX_BYTES:
-            data = data[:SUPABASE_MAX_BYTES]
-        link = None
-        if SUPABASE_ENABLED:
-            link = await sb_upload(f"agent/{chat_id}/{uuid.uuid4().hex[:8]}_{fname}", data, "application/octet-stream")
+        data = body.encode("utf-8")[:SUPABASE_MAX_BYTES]
+        link = await sb_upload(f"agent/{chat_id}/{uuid.uuid4().hex[:8]}_{fname}", data, "application/octet-stream")
         caption = f"📦 {fname}" + (f"\n☁️ {link}" if link else "")
         bio = BytesIO(data)
         bio.name = fname
@@ -3223,6 +3282,140 @@ async def deliver_agent_files(context, chat_id: int, files: list[tuple[str, str]
         finally:
             bio.close()
 
+
+def chats_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    items = chats_of(user_id)
+    lines = [f"💬 Твои чаты ({len(items)}/{MAX_CHATS_PER_USER})", "",
+             "Нажми на чат, чтобы переключиться. 🗑 — удалить чат со всей историей и картинками.", ""]
+    rows = []
+    for item in items:
+        mark = "✅ " if item["active"] else ""
+        title = item.get("title") or "Чат"
+        lines.append(f"{mark}{title} — сообщений: {item.get('messages', 0)}, картинок: {item.get('images', 0)}")
+        rows.append([
+            InlineKeyboardButton(f"{mark}{title[:28]}", callback_data=f"chsw:{item['id']}"),
+            InlineKeyboardButton("✏️", callback_data=f"chren:{item['id']}"),
+            InlineKeyboardButton("🗑", callback_data=f"chdel:{item['id']}"),
+        ])
+    if len(items) < MAX_CHATS_PER_USER:
+        rows.append([InlineKeyboardButton("➕ Новый чат", callback_data="chnew")])
+    rows.append([InlineKeyboardButton("🔙 Назад", callback_data="nsback")])
+    return "\n".join(lines)[:3800], InlineKeyboardMarkup(rows)
+
+
+def _fmt_models_block(models: dict) -> tuple[list[str], float, int]:
+    lines: list[str] = []
+    total_cost = 0.0
+    total_tokens = 0
+    for key, row in sorted(models.items(), key=lambda kv: -(kv[1]["in"] + kv[1]["out"])):
+        provider, _, model = key.partition(":")
+        tin, tout, treas = row["in"], row["out"], row["reason"]
+        total_tokens += tin + tout
+        cost = calc_cost_rub(provider, model, tin, tout)
+        if cost is None:
+            cost_str = "цена не задана"
+        else:
+            total_cost += cost
+            cost_str = f"{cost:.4f} ₽"
+        reason_part = f", мышл. {treas}" if treas else ""
+        est_part = f" (оценок: {row['est']})" if row.get("est") else ""
+        lines.append(f"• {model} [{provider}]\n"
+                     f"  запросов {row['req']}{est_part} · вход {tin}{reason_part} · выход {tout}\n"
+                     f"  всего {tin + tout} ток. · {cost_str}")
+    return lines, total_cost, total_tokens
+
+
+def build_stats_text(templates_count: int, users_count: int) -> str:
+    lines = [
+        "📊 Статистика",
+        f"🖼 Шаблонов: {templates_count}",
+        f"⬆️ Верхних фраз: {len(get_phrases('top'))}",
+        f"⬇️ Нижних фраз: {len(get_phrases('bottom'))}",
+        f"👥 Пользователей: {users_count}",
+        f"👮 Админов: {len(ADMIN_IDS)}",
+        f"💾 Хранилище: {DATA_DIR}",
+        f"☁️ Supabase: {'подключён (' + SUPABASE_BUCKET + ')' if SUPABASE_ENABLED else 'не настроен'}",
+        f"🌐 Tavily: {'ключ задан' if TAVILY_API_KEY else 'ключ не задан'}",
+        f"📄 PDF ✓ · docx {'✓' if has_docx() else '✗'} · xlsx {'✓' if has_xlsx() else '✗'} · "
+        f"pptx {'✓' if has_pptx() else '✗'} · HEIC {'✓' if HEIC_SUPPORTED else '✗'}",
+        "",
+        "🧠 Расход токенов по моделям (все пользователи):",
+    ]
+    usage = usage_snapshot()
+    if not usage:
+        lines.append("Пока нет запросов к моделям.")
+        return "\n".join(lines)
+    block, total_cost, total_tokens = _fmt_models_block(usage)
+    lines.extend(block)
+    lines.append("")
+    lines.append(f"Σ Токенов: {total_tokens} · Стоимость: {total_cost:.4f} ₽")
+    return "\n".join(lines)[:3900]
+
+
+def user_stats_view(target_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    models = user_usage_snapshot(target_id)
+    items = chats_of(target_id)
+    s = get_user_settings(target_id)
+    lines = [
+        f"👤 Пользователь {target_id}",
+        f"Модель сейчас: {provider_config(s)['label']}",
+        f"Чатов: {len(items)} · сообщений всего: {sum(i.get('messages', 0) for i in items)}",
+        "",
+    ]
+    if not models:
+        lines.append("Запросов к моделям не было.")
+        total_cost = 0.0
+        total_tokens = 0
+    else:
+        block, total_cost, total_tokens = _fmt_models_block(models)
+        lines.append("🧠 По моделям:")
+        lines.extend(block)
+        lines.append("")
+        lines.append(f"Σ Токенов: {total_tokens} · Стоимость: {total_cost:.4f} ₽")
+    rows = [[InlineKeyboardButton("⬅️ К списку", callback_data="ustat:0")]]
+    return "\n".join(lines)[:3800], InlineKeyboardMarkup(rows)
+
+
+def user_stats_list(page: int) -> tuple[str, InlineKeyboardMarkup]:
+    data = all_user_usage_snapshot()
+    known = users_snapshot()
+    ids = sorted(set(known) | {int(k) for k in data.keys() if k.lstrip("-").isdigit()})
+
+    def total(uid: int) -> int:
+        models = data.get(str(uid)) or {}
+        return sum(r["in"] + r["out"] for r in models.values())
+
+    ids.sort(key=lambda uid: -total(uid))
+    pages = max(1, (len(ids) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    start = page * PAGE_SIZE
+    batch = ids[start:start + PAGE_SIZE]
+    lines = [f"👥 Статистика по пользователям · страница {page + 1}/{pages}", ""]
+    rows = []
+    for uid in batch:
+        models = data.get(str(uid)) or {}
+        tokens = total(uid)
+        cost = 0.0
+        for key, row in models.items():
+            provider, _, model = key.partition(":")
+            c = calc_cost_rub(provider, model, row["in"], row["out"])
+            if c:
+                cost += c
+        lines.append(f"{uid} · {tokens} ток. · {cost:.4f} ₽ · моделей: {len(models)}")
+        rows.append([InlineKeyboardButton(f"👤 {uid} · {tokens} ток.", callback_data=f"ustatu:{uid}")])
+    if not batch:
+        lines.append("Пользователей пока нет.")
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"ustat:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"ustat:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("🏠 Главное меню", callback_data="home")])
+    return "\n".join(lines)[:3800], InlineKeyboardMarkup(rows)
+
+
 async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages: list | None = None) -> None:
     if ud.get("neuro_busy"):
         await message.reply_text("⏳ Предыдущий запрос ещё обрабатывается, подожди.")
@@ -3233,14 +3426,32 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
         settings = get_user_settings(user_id)
         cfg = provider_config(settings)
         agent_mode = bool(settings.get("agent"))
+        neuro_chat = await asyncio.to_thread(active_chat, user_id)
 
         batch = [message] + list(extra_messages or [])
-        texts = []
-        for m in batch:
-            t = (getattr(m, "text", None) or getattr(m, "caption", None) or "").strip()
-            if t:
-                texts.append(t)
-        user_text = "\n".join(texts)[:NEURO_INPUT_LIMIT]
+        texts = [(getattr(m, "text", None) or getattr(m, "caption", None) or "").strip() for m in batch]
+        user_text = "\n".join(t for t in texts if t)[:NEURO_INPUT_LIMIT]
+
+        new_name = parse_rename_request(user_text)
+        if new_name:
+            doc = await asyncio.to_thread(ctx_last_document, user_id, neuro_chat)
+            if not doc or not doc.get("data_b64"):
+                await message.reply_text("📄 В этом чате нет сохранённого документа для переименования. "
+                                         "Сначала собери документ.", reply_markup=NEURO_KB)
+                return
+            old_ext = os.path.splitext(doc["name"])[1].lower()
+            new_ext = os.path.splitext(new_name)[1].lower()
+            if new_ext not in DOC_FORMATS:
+                new_name = new_name + old_ext
+            new_name = sanitize_filename(new_name, old_ext)
+            data = base64.b64decode(doc["data_b64"])
+            ok = await deliver_document(context, chat_id, new_name, data, int(doc.get("pages") or 0))
+            if ok:
+                await asyncio.to_thread(ctx_set_last_document, user_id, neuro_chat, new_name, data,
+                                        int(doc.get("pages") or 0))
+                await asyncio.to_thread(ctx_append, user_id, neuro_chat, "assistant",
+                                        f"[Документ переименован: {new_name}]")
+            return
 
         code_file = await neuro_code_file(context, message)
         if code_file and code_file.get("error"):
@@ -3250,13 +3461,9 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
         images = [] if code_file else await collect_message_images(context, batch)
 
         if not user_text and not images and not code_file:
-            doc = getattr(message, "document", None)
-            if doc:
-                await message.reply_text(
-                    "📄 Этот формат я не читаю. Пришли код текстовым файлом (.py, .html, .js, .txt), "
-                    "картинку (фото, .jpg, .png, .webp, .heic) или текст.",
-                    reply_markup=NEURO_KB,
-                )
+            if getattr(message, "document", None):
+                await message.reply_text("📄 Этот формат я не читаю. Пришли код текстовым файлом, "
+                                         "картинку (фото, jpg, png, webp, heic) или текст.", reply_markup=NEURO_KB)
             else:
                 await message.reply_text("✍️ Пришли текст, фото или файл с кодом.", reply_markup=NEURO_KB)
             return
@@ -3265,72 +3472,58 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
 
         if images:
             names = ", ".join(f"{i + 1}) {im['name']}" for i, im in enumerate(images))
-            history_note = f"[Прислано изображений: {len(images)} — {names}]"
-            neuro_append(chat_id, "user", history_note, images=images)
+            await asyncio.to_thread(ctx_append, user_id, neuro_chat, "user",
+                                    f"[Прислано изображений: {len(images)} — {names}]", images)
 
-        if requested_ext and (images or context_images(chat_id)):
+        ctx_imgs = await asyncio.to_thread(ctx_images, user_id, neuro_chat)
+
+        if requested_ext and ctx_imgs:
             status = await message.reply_text(f"📄 Собираю {DOC_FORMATS.get(requested_ext, requested_ext)}…")
-            ok, info = await auto_build_document(context, chat_id, requested_ext, user_text, status)
-            neuro_append(chat_id, "user", user_text or "[запрос на документ]")
-            neuro_append(chat_id, "assistant", f"[Документ: {info}]" if ok else "[Сборка документа не удалась]")
+            ok, info = await auto_build_document(context, chat_id, user_id, neuro_chat,
+                                                 requested_ext, user_text, status)
+            await asyncio.to_thread(ctx_append, user_id, neuro_chat, "user", user_text or "[запрос документа]")
+            await asyncio.to_thread(ctx_append, user_id, neuro_chat, "assistant",
+                                    f"[Документ: {info}]" if ok else "[Сборка не удалась]")
             if ok:
                 try:
-                    await status.edit_text(
-                        f"✅ Готово: {info}.\n"
-                        f"В контексте {len(context_images(chat_id))} изображений — можно запросить другой формат."
-                    )
+                    await status.edit_text(f"✅ Готово: {info}.\nКартинок в чате: {len(ctx_imgs)}. "
+                                           f"Можно запросить другой формат или переименовать файл.")
                 except TelegramError:
                     pass
             return
 
         if images and not user_text:
             await message.reply_text(
-                f"🖼 Принято изображений: {len(images)}. Они в твоём контексте.\n"
-                "Напиши, что сделать: «сделай pdf», «собери word», «сделай excel», "
-                "«презентацию pptx», «html страницу», «архив zip» — соберу сам.",
-                reply_markup=NEURO_KB,
-            )
+                f"🖼 Принято изображений: {len(images)}. Всего в чате: {len(ctx_imgs)}.\n"
+                "Напиши, что сделать: «сделай pdf», «собери word», «сделай excel», «презентацию pptx», "
+                "«html страницу», «архив zip».", reply_markup=NEURO_KB)
             return
 
         if not user_text:
             user_text = "Опиши, что на изображениях, и помоги по ним."
 
         if code_file:
-            task_text = user_text
             trunc_note = "\n[ВНИМАНИЕ: файл обрезан по лимиту символов]" if code_file.get("truncated") else ""
-            display_text = (
-                f"{task_text}\n[ФАЙЛ {code_file['name']}]\n{code_file['text']}\n"
-                f"[КОНЕЦ ФАЙЛА {code_file['name']}]{trunc_note}"
-            )
-            history_text = f"{task_text}\n[Прислан файл: {code_file['name']}, {len(code_file['text'])} символов]"
+            display_text = (f"{user_text}\n[ФАЙЛ {code_file['name']}]\n{code_file['text']}\n"
+                            f"[КОНЕЦ ФАЙЛА {code_file['name']}]{trunc_note}")
+            history_text = f"{user_text}\n[Прислан файл: {code_file['name']}]"
         else:
-            display_text = user_text
-            history_text = user_text
+            display_text = history_text = user_text
 
-        ctx_imgs = context_images(chat_id)
         vision_images = ctx_imgs[-NEURO_IMAGE_MAX:]
         if vision_images:
             names = ", ".join(f"{i + 1}) {im['name']} ({im['size'][0]}x{im['size'][1]})"
                               for i, im in enumerate(vision_images))
-            display_text += f"\n[ИЗОБРАЖЕНИЯ В КОНТЕКСТЕ: {names}]"
+            display_text += f"\n[ИЗОБРАЖЕНИЯ В ЧАТЕ: {names}]"
             if requested_ext:
-                display_text += f"\n[ЗАПРОШЕННЫЙ ФОРМАТ ДОКУМЕНТА: {requested_ext}]"
+                display_text += f"\n[ЗАПРОШЕННЫЙ ФОРМАТ: {requested_ext}]"
 
-        snapshot_raw = neuro_history_snapshot(chat_id)
-        snapshot = []
-        for entry in snapshot_raw:
-            if entry.get("role") == "user" and entry.get("images"):
-                snapshot.append({"role": "user", "content": entry["content"]})
-            else:
-                snapshot.append({"role": entry["role"], "content": entry["content"]})
-
+        snapshot = await asyncio.to_thread(ctx_history, user_id, neuro_chat)
         if vision_images:
             user_content = [{"type": "text", "text": display_text}]
             for im in vision_images:
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{im['b64']}"},
-                })
+                user_content.append({"type": "image_url",
+                                     "image_url": {"url": f"data:image/jpeg;base64,{im['b64']}"}})
         else:
             user_content = display_text
 
@@ -3339,35 +3532,45 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
             {"role": "user", "content": user_content}
         ]
         max_tokens = AGENT_MAX_TOKENS if agent_mode else NEURO_MAX_TOKENS
+        chat_title = next((c["title"] for c in chats_of(user_id) if c["id"] == neuro_chat), "Чат")
         status = await message.reply_text(
-            "🤖 Нейрофей думает…" + (" 📦 (агент)" if agent_mode else "")
+            f"🤖 Нейрофей думает… 💬 {chat_title}" + (" 📦" if agent_mode else "")
             + (f" 📄 {code_file['name']}" if code_file else "")
             + (f" 🖼 {len(vision_images)}" if vision_images else "")
             + (" 🌐" if settings.get("search") and TAVILY_API_KEY and is_admin(user_id) else "")
         )
         async with AI_SEM:
-            result = await neuro_run(context, chat_id, ud, cfg, settings, messages, max_tokens, agent_mode, status)
+            result = await neuro_run(cfg, settings, messages, max_tokens, agent_mode, status, user_id)
 
         raw_reply = result.get("content") or ""
         agent_files: list[tuple[str, str]] = []
         doc_reqs: list[dict] = []
         if agent_mode and raw_reply:
-            raw_reply, doc_reqs = extract_doc_requests(raw_reply)
+            raw_reply, doc_reqs = extract_doc_requests(raw_reply, len(ctx_imgs))
             raw_reply, agent_files = extract_agent_files(raw_reply)
         reply = filter_meta(clean_response(raw_reply))
 
         doc_done: list[str] = []
-        if doc_reqs:
-            doc_done = await handle_doc_requests(context, chat_id, doc_reqs, status)
-        elif requested_ext and (images or ctx_imgs):
-            ok, info = await auto_build_document(context, chat_id, requested_ext, user_text, status)
+        if doc_reqs and ctx_imgs:
+            for req in doc_reqs[:4]:
+                try:
+                    await status.edit_text(f"📄 Собираю {req['name']}…")
+                except TelegramError:
+                    pass
+                ok, info = await assemble_document(context, chat_id, user_id, neuro_chat, req["name"],
+                                                   req.get("pages") or [], ctx_imgs, status)
+                if ok:
+                    doc_done.append(info)
+        elif requested_ext and ctx_imgs:
+            ok, info = await auto_build_document(context, chat_id, user_id, neuro_chat,
+                                                 requested_ext, user_text, status)
             if ok:
                 doc_done.append(info)
 
         if not reply and not agent_files and not doc_done:
             reason = result.get("error") or "модель не вернула ответ"
             try:
-                await status.edit_text(f"❌ Нейрофей не ответил.\nПричина: {reason}\nПопробуй очистить контекст (🧹).")
+                await status.edit_text(f"❌ Нейрофей не ответил.\nПричина: {reason}\nПопробуй 🧹 Очистить контекст.")
             except TelegramError:
                 pass
             return
@@ -3376,13 +3579,13 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
         if result.get("sources"):
             footer += "\n🌐 Источники:\n" + "\n".join(result["sources"][:3])
 
-        neuro_append(chat_id, "user", history_text)
+        await asyncio.to_thread(ctx_append, user_id, neuro_chat, "user", history_text)
         hist_reply = reply or ""
         if agent_files:
             hist_reply += "\n[Файлы: " + ", ".join(f[0] for f in agent_files) + "]"
         if doc_done:
             hist_reply += "\n[Документы: " + ", ".join(doc_done) + "]"
-        neuro_append(chat_id, "assistant", hist_reply.strip())
+        await asyncio.to_thread(ctx_append, user_id, neuro_chat, "assistant", hist_reply.strip())
 
         body = reply
         if not body and doc_done:
@@ -3415,6 +3618,7 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
     finally:
         ud.pop("neuro_busy", None)
 
+
 async def flush_neuro_album(context, chat_id: int, ud: dict, key: str) -> None:
     albums = context.bot_data.setdefault("neuro_albums", {})
     await asyncio.sleep(IMG_ALBUM_DELAY)
@@ -3422,52 +3626,45 @@ async def flush_neuro_album(context, chat_id: int, ud: dict, key: str) -> None:
     if not entry:
         return
     msgs = entry.get("messages") or []
-    if not msgs:
-        return
-    async with chat_lock(context, chat_id):
-        await neuro_answer(context, chat_id, ud, msgs[0], extra_messages=msgs[1:])
+    if msgs:
+        async with chat_lock(context, chat_id):
+            await neuro_answer(context, chat_id, ud, msgs[0], extra_messages=msgs[1:])
+
 
 def queue_neuro_album(context, chat_id: int, ud: dict, message) -> None:
     albums = context.bot_data.setdefault("neuro_albums", {})
     key = f"{chat_id}:{message.media_group_id}"
-    entry = albums.get(key)
-    if entry is None:
-        entry = {"messages": [], "task": None}
-        albums[key] = entry
+    entry = albums.setdefault(key, {"messages": [], "task": None})
     entry["messages"].append(message)
     task = entry.get("task")
     if task and not task.done():
         task.cancel()
     entry["task"] = asyncio.create_task(flush_neuro_album(context, chat_id, ud, key))
 
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_message or not update.effective_chat:
         return
     chat = update.effective_chat
-    is_private = chat.type == "private"
     async with chat_lock(context, chat.id):
         context.user_data.clear()
         await track_user(update.effective_user.id)
         await update.effective_message.reply_text(
-            "👋 Привет! Я Memofey v10.9\n"
-            "🎭 Шаблоны — случайная картинка из твоей коллекции\n"
-            "🖼 Выбрать шаблон — выбор вручную\n"
-            "📸 Загрузить — сделать из фото шаблон\n"
-            "🎨 Сгенерировать картинку — нарисую по описанию (сохранится только по кнопке)\n"
-            "✍️ Добавить фразу — пополнить банк надписей (хранится в Supabase)\n"
-            "🧠 Нейросеть — ИИ посмотрит картинку и придумает надпись\n"
-            "🤖 Нейрофей — умный чат: текст, фото (вкл. HEIC), файлы с кодом 📄\n"
-            "📄 Документы из картинок собираются автоматически: pdf, word, excel, pptx, html, txt, md, csv, zip\n"
+            "👋 Привет! Я Memofey v10.10\n"
+            "🎭 Шаблоны · 🖼 Выбрать шаблон · 📸 Загрузить\n"
+            "🎨 Сгенерировать картинку · ✍️ Добавить фразу · 🧠 Нейросеть\n"
+            "🤖 Нейрофей — чат с ИИ: текст, фото (вкл. HEIC), файлы с кодом\n"
+            "📄 Документы из картинок собираются сами: pdf, word, excel, pptx, html, txt, md, csv, zip\n"
+            f"💬 До {MAX_CHATS_PER_USER} чатов на человека, переключение и удаление\n"
+            "💾 Всё хранится на сервере и переживает перезапуск\n"
             "🆘 Техподдержка — связь с админом\n"
-            "Своя надпись: ВЕРХ | НИЗ. Без «|» текст пойдёт вниз.\n"
-            "В группах работают команды /meme, /ai, /ask.",
-            reply_markup=main_kb(update.effective_user.id) if is_private else None,
+            "Своя надпись: ВЕРХ | НИЗ. В группах: /meme, /ai, /ask.",
+            reply_markup=main_kb(update.effective_user.id) if chat.type == "private" else None,
         )
 
+
 async def cmd_meme(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    chat = update.effective_chat
-    user = update.effective_user
+    message, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not message or not chat or not user:
         return
     await track_user(user.id)
@@ -3479,27 +3676,23 @@ async def cmd_meme(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         bottom = random.choice(get_phrases("bottom") or ["А НА МОЁМ РАБОТАЛО"])
     await send_meme(context, chat.id, top, bottom, reply_to=message.message_id)
 
+
 async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    chat = update.effective_chat
-    user = update.effective_user
+    message, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not message or not chat or not user:
         return
     await track_user(user.id)
-    ud = context.user_data if chat.type == "private" else {}
-    await ai_generate(context, chat.id, ud, message)
+    await ai_generate(context, chat.id, context.user_data if chat.type == "private" else {}, message)
+
 
 async def cmd_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    chat = update.effective_chat
-    user = update.effective_user
+    message, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not message or not chat or not user:
         return
     await track_user(user.id)
     question = " ".join(context.args or []).strip()
-    has_doc = bool(getattr(message, "document", None))
-    if not question and not message.photo and not has_doc:
-        await message.reply_text("Использование: /ask твой вопрос (можно приложить файл с кодом или картинки)")
+    if not question and not message.photo and not getattr(message, "document", None):
+        await message.reply_text("Использование: /ask вопрос (можно приложить файл или картинки)")
         return
     ud = context.user_data if chat.type == "private" else {}
     if question:
@@ -3519,17 +3712,18 @@ async def cmd_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         await neuro_answer(context, chat.id, ud, message)
 
+
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    chat = update.effective_chat
-    if not message or not chat:
+    message, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if not message or not chat or not user:
         return
-    neuro_reset_context(chat.id)
-    await message.reply_text("🧹 Контекст и картинки очищены (только у тебя).")
+    cid = await asyncio.to_thread(active_chat, user.id)
+    await asyncio.to_thread(ctx_clear, user.id, cid)
+    await message.reply_text("🧹 Текущий чат очищен (история и картинки). Остальные чаты не тронуты.")
+
 
 async def cmd_addadmin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    user = update.effective_user
+    message, user = update.effective_message, update.effective_user
     if not message or not user:
         return
     if not is_super_admin(user.id):
@@ -3547,14 +3741,12 @@ async def cmd_addadmin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if uid == SUPER_ADMIN:
         await message.reply_text("⚠️ Это супер-админ.")
         return
-    if add_admin_sync(uid):
-        await message.reply_text(f"✅ Пользователь {uid} назначен админом.")
-    else:
-        await message.reply_text(f"⚠️ Пользователь {uid} уже админ.")
+    await message.reply_text(f"✅ Пользователь {uid} назначен админом." if add_admin_sync(uid)
+                             else f"⚠️ Пользователь {uid} уже админ.")
+
 
 async def cmd_rmadmin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    user = update.effective_user
+    message, user = update.effective_message, update.effective_user
     if not message or not user:
         return
     if not is_super_admin(user.id):
@@ -3572,10 +3764,9 @@ async def cmd_rmadmin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if uid == SUPER_ADMIN:
         await message.reply_text("⚠️ Нельзя снять права супер-админа.")
         return
-    if remove_admin_sync(uid):
-        await message.reply_text(f"✅ Права админа сняты с {uid}.")
-    else:
-        await message.reply_text(f"⚠️ Пользователь {uid} не был админом.")
+    await message.reply_text(f"✅ Права админа сняты с {uid}." if remove_admin_sync(uid)
+                             else f"⚠️ Пользователь {uid} не был админом.")
+
 
 async def _process_upload_batch(context, chat_id: int, user_id: int, messages: list) -> None:
     try:
@@ -3602,19 +3793,13 @@ async def _process_upload_batch(context, chat_id: int, user_id: int, messages: l
     context.user_data["flow"] = None
     if status:
         try:
-            if saved > 0:
-                await status.edit_text(
-                    f"✅ Сохранено шаблонов: {saved}.\nДоступны в «🎭 Шаблоны» и «🖼 Выбрать шаблон»."
-                    + ("\n☁️ Копии отправляются в Supabase." if SUPABASE_ENABLED and SUPABASE_AUTO_UPLOAD else ""),
-                    reply_markup=main_kb(user_id),
-                )
+            if saved:
+                await status.edit_text(f"✅ Сохранено шаблонов: {saved}.", reply_markup=main_kb(user_id))
             else:
                 await status.edit_text("❌ Не удалось сохранить ни одного фото.", reply_markup=main_kb(user_id))
         except TelegramError:
-            try:
-                await context.bot.send_message(chat_id, f"✅ Сохранено шаблонов: {saved}.", reply_markup=main_kb(user_id))
-            except TelegramError:
-                pass
+            pass
+
 
 async def ai_generate(context, chat_id: int, ud, message) -> None:
     path = ud.get("chosen_template")
@@ -3624,16 +3809,13 @@ async def ai_generate(context, chat_id: int, ud, message) -> None:
             await message.reply_text("❌ Нет шаблонов. Нажми «📸 Загрузить».", reply_markup=CAPTION_KB)
             return
         path = random.choice(files)
-    status = await message.reply_text("🤖 Нейросеть смотрит на картинку и придумывает надпись…")
-    result = await generate_ai_caption(path)
+    status = await message.reply_text("🤖 Нейросеть придумывает надпись…")
+    uid = message.from_user.id if getattr(message, "from_user", None) else chat_id
+    result = await generate_ai_caption(path, uid)
     if not result or result.get("error"):
         reason = (result or {}).get("error") or "модель не вернула подходящий ответ"
         try:
-            await status.edit_text(
-                "❌ Нейросеть не смогла придумать надпись.\n"
-                f"Причина: {reason}\n"
-                f"Модель: {QWEN_MODEL}"
-            )
+            await status.edit_text(f"❌ Не удалось придумать надпись.\nПричина: {reason}")
         except TelegramError:
             pass
         return
@@ -3643,6 +3825,7 @@ async def ai_generate(context, chat_id: int, ud, message) -> None:
         pass
     await send_meme(context, chat_id, result["top"], result["bottom"], path, message.message_id)
 
+
 async def generate_picture(context, chat_id: int, ud, message, prompt: str, _busy_held: bool = False) -> None:
     if not _busy_held:
         if ud.get("gen_busy"):
@@ -3650,17 +3833,11 @@ async def generate_picture(context, chat_id: int, ud, message, prompt: str, _bus
             return
         ud["gen_busy"] = True
     try:
-        status = await message.reply_text(
-            "🎨 Рисую картинку…\n"
-            "Сначала пробую быстрый API, при сбое — бесплатный режим (медленнее, до пары минут)."
-        )
+        status = await message.reply_text("🎨 Рисую картинку…")
         result = await pollinations_generate(prompt)
         if not result.get("data"):
             try:
-                await status.edit_text(
-                    f"❌ Не удалось сгенерировать картинку.\nПричина: {result.get('error')}",
-                    reply_markup=main_kb(message.from_user.id if getattr(message, "from_user", None) else chat_id),
-                )
+                await status.edit_text(f"❌ Не удалось сгенерировать.\nПричина: {result.get('error')}")
             except TelegramError:
                 pass
             return
@@ -3673,17 +3850,12 @@ async def generate_picture(context, chat_id: int, ud, message, prompt: str, _bus
         buf.name = "generated.jpg"
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("➕ Добавить в шаблоны", callback_data=f"genadd:{gen_id}")],
-            [
-                InlineKeyboardButton("🔁 Ещё вариант", callback_data=f"genagain:{gen_id}"),
-                InlineKeyboardButton("❌ Удалить", callback_data=f"gendel:{gen_id}"),
-            ],
+            [InlineKeyboardButton("🔁 Ещё вариант", callback_data=f"genagain:{gen_id}"),
+             InlineKeyboardButton("❌ Удалить", callback_data=f"gendel:{gen_id}")],
         ])
         try:
-            await context.bot.send_photo(
-                chat_id, photo=buf,
-                caption=f"🎨 {prompt[:900]}\nКартинка НЕ сохранена. Добавить в шаблоны?",
-                reply_markup=kb, reply_to_message_id=getattr(message, "message_id", None),
-            )
+            await context.bot.send_photo(chat_id, photo=buf, caption=f"🎨 {prompt[:900]}\nКартинка НЕ сохранена.",
+                                         reply_markup=kb, reply_to_message_id=getattr(message, "message_id", None))
         except TelegramError:
             await message.reply_text("❌ Telegram отклонил изображение.")
         finally:
@@ -3691,55 +3863,9 @@ async def generate_picture(context, chat_id: int, ud, message, prompt: str, _bus
     finally:
         ud.pop("gen_busy", None)
 
-def build_stats_text(templates_count: int, users_count: int) -> str:
-    lines = [
-        "📊 Статистика",
-        f"🖼 Шаблонов: {templates_count}",
-        f"⬆️ Верхних фраз: {len(get_phrases('top'))}",
-        f"⬇️ Нижних фраз: {len(get_phrases('bottom'))}",
-        f"👥 Пользователей: {users_count}",
-        f"👮 Админов: {len(ADMIN_IDS)}",
-        f"☁️ Supabase: {'подключён (бакет ' + SUPABASE_BUCKET + ')' if SUPABASE_ENABLED else 'не настроен'}",
-        f"🌐 Tavily: {'ключ задан' if TAVILY_API_KEY else 'ключ не задан'}",
-        f"📄 Форматы: PDF ✓ · docx {'✓' if has_docx() else '✗'} · xlsx {'✓' if has_xlsx() else '✗'} · pptx {'✓' if has_pptx() else '✗'}",
-        "",
-        "🧠 Расход токенов по моделям:",
-    ]
-    usage = usage_snapshot()
-    if not usage:
-        lines.append("Пока нет запросов к моделям.")
-        return "\n".join(lines)
-    total_cost = 0.0
-    total_tokens = 0
-    have_unknown_price = False
-    for key, row in sorted(usage.items(), key=lambda kv: -(kv[1]["in"] + kv[1]["out"])):
-        provider, _, model = key.partition(":")
-        tin, tout, treas = row["in"], row["out"], row["reason"]
-        total_tokens += tin + tout
-        cost = calc_cost_rub(provider, model, tin, tout)
-        if cost is None:
-            have_unknown_price = True
-            cost_str = "цена не задана"
-        else:
-            total_cost += cost
-            cost_str = f"{cost:.4f} ₽"
-        reason_part = f", мышл. {treas}" if treas else ""
-        est_part = f" (оценок: {row['est']})" if row.get("est") else ""
-        lines.append(
-            f"• {model} [{provider}]\n"
-            f"  запросов {row['req']}{est_part} · вход {tin}{reason_part} · выход {tout}\n"
-            f"  всего {tin + tout} ток. · {cost_str}"
-        )
-    lines.append("")
-    lines.append(f"Σ Токенов: {total_tokens} · Стоимость: {total_cost:.4f} ₽")
-    if have_unknown_price:
-        lines.append("Для моделей без цены задай NEURO_PRICES_JSON (₽ за 1M [вход, выход]).")
-    return "\n".join(lines)[:3900]
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    user = update.effective_user
-    chat = update.effective_chat
+    message, user, chat = update.effective_message, update.effective_user, update.effective_chat
     if not message or not user or not chat:
         return
     if chat.type not in ("private", "group", "supergroup"):
@@ -3753,27 +3879,23 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if target:
                 await answer_support(context, message, target)
                 return
-        has_image = bool(message_image_refs(message))
-        if has_image:
+        if message_image_refs(message):
             if flow == "wait_upload":
                 await track_user(user.id)
-                user_id = user.id
-                if user_id not in UPLOAD_BUFFERS:
-                    UPLOAD_BUFFERS[user_id] = []
-                UPLOAD_BUFFERS[user_id].append(message)
-                if user_id in UPLOAD_TIMERS:
-                    UPLOAD_TIMERS[user_id].cancel()
+                UPLOAD_BUFFERS.setdefault(user.id, []).append(message)
+                if user.id in UPLOAD_TIMERS:
+                    UPLOAD_TIMERS[user.id].cancel()
 
                 async def process_later():
                     await asyncio.sleep(1.5)
-                    msgs = UPLOAD_BUFFERS.pop(user_id, [])
-                    UPLOAD_TIMERS.pop(user_id, None)
+                    msgs = UPLOAD_BUFFERS.pop(user.id, [])
+                    UPLOAD_TIMERS.pop(user.id, None)
                     if msgs:
-                        await _process_upload_batch(context, chat.id, user_id, msgs)
+                        await _process_upload_batch(context, chat.id, user.id, msgs)
 
-                UPLOAD_TIMERS[user_id] = asyncio.create_task(process_later())
+                UPLOAD_TIMERS[user.id] = asyncio.create_task(process_later())
                 return
-            elif flow == "neuro":
+            if flow == "neuro":
                 await track_user(user.id)
                 if getattr(message, "media_group_id", None):
                     queue_neuro_album(context, chat.id, ud, message)
@@ -3798,15 +3920,12 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         if text == "🛠 Админка" and is_admin(user.id):
             ud["flow"] = "admin"
-            kb = ADMIN_SUPER_KB if is_super_admin(user.id) else ADMIN_LITE_KB
-            await message.reply_text("🛠 Админ-панель:", reply_markup=kb)
+            await message.reply_text("🛠 Админ-панель:",
+                                     reply_markup=ADMIN_SUPER_KB if is_super_admin(user.id) else ADMIN_LITE_KB)
             return
         if text == "📸 Загрузить":
             ud["flow"] = "wait_upload"
-            await message.reply_text(
-                "📸 Пришли фото (можно сразу альбом до 20 штук) — они станут шаблонами.\n"
-                "Отмена: «◀️ Назад».", reply_markup=UPLOAD_KB,
-            )
+            await message.reply_text("📸 Пришли фото (можно альбом) — они станут шаблонами.", reply_markup=UPLOAD_KB)
             return
         if flow == "wait_upload":
             await message.reply_text("📸 Пришли именно фото.", reply_markup=UPLOAD_KB)
@@ -3816,8 +3935,21 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         if flow == "neuro":
             if text == "🧹 Очистить контекст":
-                neuro_reset_context(chat.id)
-                await message.reply_text("🧹 Контекст и картинки очищены (только у тебя).", reply_markup=NEURO_KB)
+                cid = await asyncio.to_thread(active_chat, user.id)
+                await asyncio.to_thread(ctx_clear, user.id, cid)
+                await message.reply_text("🧹 Текущий чат очищен. Другие чаты не тронуты.", reply_markup=NEURO_KB)
+                return
+            if text == "💬 Чаты":
+                txt, kb = await asyncio.to_thread(chats_view, user.id)
+                await message.reply_text(txt, reply_markup=kb)
+                return
+            if text == "➕ Новый чат":
+                cid = await asyncio.to_thread(create_chat, user.id)
+                if cid:
+                    await message.reply_text("➕ Создан новый чат. Он активен.", reply_markup=NEURO_KB)
+                else:
+                    await message.reply_text(f"⚠️ Достигнут лимит {MAX_CHATS_PER_USER} чатов. Удали лишний в 💬 Чаты.",
+                                             reply_markup=NEURO_KB)
                 return
             if text == "⚙️ Настройки":
                 txt, kb = neuro_settings_view(user.id)
@@ -3825,24 +3957,28 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 return
             await neuro_answer(context, chat.id, ud, message)
             return
+        if flow == "wait_chat_title":
+            cid = ud.pop("rename_chat", None)
+            if cid:
+                await asyncio.to_thread(rename_chat, user.id, cid, text)
+            ud["flow"] = "neuro"
+            txt, kb = await asyncio.to_thread(chats_view, user.id)
+            await message.reply_text(txt, reply_markup=kb)
+            return
         if flow == "wait_temp":
             try:
                 value = float(text.replace(",", "."))
             except ValueError:
                 await message.reply_text("⚠️ Пришли число от 0 до 2, например 0.7.")
                 return
-            value = max(0.0, min(2.0, value))
-            update_user_settings(user.id, temperature=round(value, 2))
+            update_user_settings(user.id, temperature=round(max(0.0, min(2.0, value)), 2))
             ud["flow"] = "neuro" if ud.get("prev_flow") == "neuro" else "admin"
             txt, kb = neuro_settings_view(user.id)
             await message.reply_text(txt, reply_markup=kb)
             return
         if flow == "wait_gen_prompt":
             if len(text) > GEN_PROMPT_MAX_LEN:
-                await message.reply_text(
-                    f"⚠️ Слишком длинное описание. Максимум {GEN_PROMPT_MAX_LEN} символов.",
-                    reply_markup=GEN_KB,
-                )
+                await message.reply_text(f"⚠️ Максимум {GEN_PROMPT_MAX_LEN} символов.", reply_markup=GEN_KB)
                 return
             if ud.get("gen_busy"):
                 await message.reply_text("⏳ Подожди, предыдущая картинка ещё рисуется.", reply_markup=GEN_KB)
@@ -3858,10 +3994,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 return
             kind = "top" if flow == "wait_top" else "bottom"
             ok, phrase = await asyncio.to_thread(add_phrase_sync, kind, text)
-            await message.reply_text(
-                f"✅ Добавлено: «{phrase}»" if ok else "⚠️ Такая фраза уже есть или пуста.",
-                reply_markup=PHRASE_KB,
-            )
+            await message.reply_text(f"✅ Добавлено: «{phrase}»" if ok else "⚠️ Такая фраза уже есть или пуста.",
+                                     reply_markup=PHRASE_KB)
             ud["flow"] = "phrase_menu"
             return
         if flow == "wait_broadcast":
@@ -3869,48 +4003,32 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 ud.clear()
                 return
             if len(text) > BROADCAST_MAX_LEN:
-                await message.reply_text(f"⚠️ Слишком длинный текст. Максимум {BROADCAST_MAX_LEN} символов.")
+                await message.reply_text(f"⚠️ Максимум {BROADCAST_MAX_LEN} символов.")
                 return
             ud["pending"] = {"type": "broadcast", "text": text}
             ud["flow"] = "admin"
             await message.reply_text("📢 Подтверди рассылку:\n" + text[:1500], reply_markup=CONFIRM_KB)
             return
-        if flow == "wait_add_admin":
+        if flow in {"wait_add_admin", "wait_rm_admin"}:
             if not is_super_admin(user.id):
                 ud.clear()
                 return
             try:
                 uid = int(text.strip())
             except ValueError:
-                await message.reply_text("❌ Некорректный ID. Пришли числовой ID пользователя.")
+                await message.reply_text("❌ Пришли числовой ID пользователя.")
                 return
             if uid == SUPER_ADMIN:
-                await message.reply_text("⚠️ Это супер-админ.")
+                await message.reply_text("⚠️ Это супер-админ, его нельзя менять.")
                 ud["flow"] = "admin"
                 return
-            if add_admin_sync(uid):
-                await message.reply_text(f"✅ Пользователь {uid} назначен админом.", reply_markup=ADMIN_SUPER_KB)
+            if flow == "wait_add_admin":
+                ok = add_admin_sync(uid)
+                msg = f"✅ Пользователь {uid} назначен админом." if ok else f"⚠️ {uid} уже админ."
             else:
-                await message.reply_text(f"⚠️ Пользователь {uid} уже админ.", reply_markup=ADMIN_SUPER_KB)
-            ud["flow"] = "admin"
-            return
-        if flow == "wait_rm_admin":
-            if not is_super_admin(user.id):
-                ud.clear()
-                return
-            try:
-                uid = int(text.strip())
-            except ValueError:
-                await message.reply_text("❌ Некорректный ID. Пришли числовой ID пользователя.")
-                return
-            if uid == SUPER_ADMIN:
-                await message.reply_text("⚠️ Нельзя снять права супер-админа.")
-                ud["flow"] = "admin"
-                return
-            if remove_admin_sync(uid):
-                await message.reply_text(f"✅ Права админа сняты с {uid}.", reply_markup=ADMIN_SUPER_KB)
-            else:
-                await message.reply_text(f"⚠️ Пользователь {uid} не был админом.", reply_markup=ADMIN_SUPER_KB)
+                ok = remove_admin_sync(uid)
+                msg = f"✅ Права сняты с {uid}." if ok else f"⚠️ {uid} не был админом."
+            await message.reply_text(msg, reply_markup=ADMIN_SUPER_KB)
             ud["flow"] = "admin"
             return
         if flow == "wait_text":
@@ -3923,10 +4041,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         if text == "✍️ Своя надпись":
             ud["flow"] = "wait_text"
-            await message.reply_text(
-                "✍️ Пришли надпись.\nФормат: ВЕРХ | НИЗ\nБез «|» — текст будет снизу.\nОтмена: «◀️ Назад».",
-                reply_markup=CAPTION_KB,
-            )
+            await message.reply_text("✍️ Пришли надпись.\nФормат: ВЕРХ | НИЗ", reply_markup=CAPTION_KB)
             return
         if text == "🧠 Нейросеть":
             await ai_generate(context, chat.id, ud, message)
@@ -3942,14 +4057,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         if text == "🎨 Сгенерировать картинку":
             ud["flow"] = "wait_gen_prompt"
-            await message.reply_text(
-                "🎨 Опиши, что нарисовать.\n"
-                "Например: «рыжий кот за офисным столом с ноутбуком, смешное фото».\n"
-                "Можно писать по-русски или по-английски.\n"
-                "Картинка НЕ сохранится, пока не нажмёшь «Добавить в шаблоны».\n"
-                "Отмена: «◀️ Назад».",
-                reply_markup=GEN_KB,
-            )
+            await message.reply_text("🎨 Опиши, что нарисовать.\nКартинка сохранится только по кнопке.",
+                                     reply_markup=GEN_KB)
             return
         if text == "🤖 Нейрофей":
             ud["flow"] = "neuro"
@@ -3963,16 +4072,15 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if s["search"] and TAVILY_API_KEY and is_admin(user.id):
                 extras.append("поиск 🌐")
             extras_str = (" · " + ", ".join(extras)) if extras else ""
-            buffered = len(context_images(chat.id))
+            items = await asyncio.to_thread(chats_of, user.id)
+            current = next((c for c in items if c["active"]), items[0])
+            imgs = await asyncio.to_thread(ctx_images, user.id, current["id"])
             await message.reply_text(
                 f"🤖 Нейрофей на связи ({cfg['label']}{extras_str}).\n"
-                "Пиши вопрос, пришли фото (или HEIC) или файл с кодом 📄.\n"
-                "📄 Документы из картинок делаю сам: пришли фото с подписью "
-                "«сделай pdf», «собери word», «сделай excel», «презентацию pptx», «html страницу», "
-                "«текстовый файл», «архив zip». Можно добавить титул и подписи.\n"
-                f"В твоём контексте сейчас {buffered} изображений. "
-                "Картинки живут только здесь — «🧹 Очистить контекст» удаляет их у тебя, у других свой контекст.\n"
-                "Выход: «◀️ Выйти из Нейрофея».",
+                f"💬 Активный чат: {current['title']} ({len(items)}/{MAX_CHATS_PER_USER}), картинок: {len(imgs)}.\n"
+                "Пришли фото с подписью «сделай pdf / word / excel / pptx / html / zip» — соберу сам.\n"
+                "Переименование: «переименуй в \"ДЗ Иванов Тимофей\"».\n"
+                "💬 Чаты — переключение и удаление. 🧹 — очистка только текущего чата.",
                 reply_markup=NEURO_KB,
             )
             return
@@ -4007,37 +4115,38 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
         if text == "🗑 Очистить всё" and is_super_admin(user.id):
             ud["pending"] = {"type": "clear"}
-            await message.reply_text("⚠️ Удалить ВСЕ шаблоны и превью? Это необратимо.", reply_markup=CONFIRM_KB)
+            await message.reply_text("⚠️ Удалить ВСЕ шаблоны и превью?", reply_markup=CONFIRM_KB)
             return
         if text == "🗑 Удалить фразу" and is_super_admin(user.id):
             ud["flow"] = "phrase_admin"
             await send_phrase_menu(context, chat.id)
             return
         if text == "📊 Статистика":
-            stats = build_stats_text(
-                len(await asyncio.to_thread(list_templates)),
-                len(await asyncio.to_thread(users_snapshot)),
-            )
+            stats = build_stats_text(len(await asyncio.to_thread(list_templates)),
+                                     len(await asyncio.to_thread(users_snapshot)))
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("♻️ Сбросить счётчики токенов", callback_data="usagereset")]])
             await message.reply_text(stats, reply_markup=kb)
             return
+        if text == "👥 Статистика по юзерам" and is_super_admin(user.id):
+            txt, kb = await asyncio.to_thread(user_stats_list, 0)
+            await message.reply_text(txt, reply_markup=kb)
+            return
         if text == "📢 Рассылка":
             ud["flow"] = "wait_broadcast"
-            kb = ADMIN_SUPER_KB if is_super_admin(user.id) else ADMIN_LITE_KB
-            await message.reply_text(
-                f"📢 Пришли текст рассылки (до {BROADCAST_MAX_LEN} символов).", reply_markup=kb
-            )
+            await message.reply_text(f"📢 Пришли текст рассылки (до {BROADCAST_MAX_LEN} символов).",
+                                     reply_markup=ADMIN_SUPER_KB if is_super_admin(user.id) else ADMIN_LITE_KB)
             return
         if text == "➕ Назначить админа" and is_super_admin(user.id):
             ud["flow"] = "wait_add_admin"
-            await message.reply_text("➕ Пришли ID пользователя, которого нужно назначить админом:", reply_markup=ADMIN_SUPER_KB)
+            await message.reply_text("➕ Пришли ID пользователя:", reply_markup=ADMIN_SUPER_KB)
             return
         if text == "➖ Снять админа" and is_super_admin(user.id):
             ud["flow"] = "wait_rm_admin"
-            await message.reply_text("➖ Пришли ID пользователя, с которого нужно снять права админа:", reply_markup=ADMIN_SUPER_KB)
+            await message.reply_text("➖ Пришли ID пользователя:", reply_markup=ADMIN_SUPER_KB)
             return
         if is_private:
             await message.reply_text("ℹ️ Используй кнопки меню или /start.", reply_markup=main_kb(user.id))
+
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
@@ -4048,22 +4157,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if q.message.chat.type not in ("private", "group", "supergroup"):
         await q.answer()
         return
-    data = q.data
-    parts = data.split(":")
+    parts = q.data.split(":")
     cmd = parts[0]
     ud = context.user_data
-    if cmd == "ai_rate":
-        try:
-            await q.edit_message_reply_markup(reply_markup=None)
-        except TelegramError:
-            pass
-        await q.answer("Оценка надписей отключена.")
-        return
+
     if cmd in {"genadd", "gendel", "genagain"} and len(parts) == 2:
         gen_id = parts[1]
         item = await asyncio.to_thread(gen_ram_get, gen_id)
         if not item:
-            await q.answer("Картинка устарела (живёт только в памяти), сгенерируй заново.", show_alert=True)
+            await q.answer("Картинка устарела, сгенерируй заново.", show_alert=True)
             return
         if cmd == "genadd":
             item = await asyncio.to_thread(gen_ram_pop, gen_id)
@@ -4073,7 +4175,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             try:
                 path = await asyncio.to_thread(save_bytes_to_templates, item["data"])
             except Exception:
-                await q.answer("Не удалось сохранить файл. Попробуй ещё раз.", show_alert=True)
+                await q.answer("Не удалось сохранить файл.", show_alert=True)
                 return
             if SUPABASE_ENABLED and SUPABASE_AUTO_UPLOAD:
                 data = await asyncio.to_thread(read_bytes, path)
@@ -4084,11 +4186,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             except TelegramError:
                 pass
             await q.answer("✅ Добавлено в шаблоны!")
-            await context.bot.send_message(
-                chat_id,
-                "✅ Картинка сохранена в шаблоны. Доступна в «🎭 Шаблоны» и «🖼 Выбрать шаблон».",
-                reply_markup=main_kb(user_id),
-            )
             return
         if cmd == "gendel":
             await asyncio.to_thread(gen_ram_pop, gen_id)
@@ -4096,44 +4193,73 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await q.edit_message_reply_markup(reply_markup=None)
             except TelegramError:
                 pass
-            await q.answer("🗑 Картинка удалена из памяти, ничего не сохранено.")
+            await q.answer("🗑 Удалено.")
             return
-        if cmd == "genagain":
-            prompt = item.get("prompt") or ud.get("last_gen_prompt") or ""
-            if not prompt:
-                await q.answer("Описание не найдено, отправь его заново.", show_alert=True)
-                return
-            if ud.get("gen_busy"):
-                await q.answer("⏳ Уже рисую, подожди.", show_alert=True)
-                return
-            ud["last_gen_prompt"] = prompt
-            ud["gen_busy"] = True
-            await q.answer("🔁 Рисую новый вариант…")
-            spawn_background(context, generate_picture(context, chat_id, ud, q.message, prompt, _busy_held=True))
+        prompt = item.get("prompt") or ud.get("last_gen_prompt") or ""
+        if not prompt:
+            await q.answer("Описание не найдено.", show_alert=True)
             return
+        if ud.get("gen_busy"):
+            await q.answer("⏳ Уже рисую, подожди.", show_alert=True)
+            return
+        ud["last_gen_prompt"] = prompt
+        ud["gen_busy"] = True
+        await q.answer("🔁 Рисую новый вариант…")
+        spawn_background(context, generate_picture(context, chat_id, ud, q.message, prompt, _busy_held=True))
+        return
+
     if cmd == "noop":
         await q.answer()
         return
-    admin_cmds = {"del", "delnav", "delcancel", "ph", "phnav", "phdel", "phmenu", "clearall",
-                  "nsmodel", "nstemp", "nstempask", "nsthink", "nsagent", "nssearch", "usagereset", "nsback"}
+
+    super_cmds = {"del", "delnav", "delcancel", "ph", "phnav", "phdel", "phmenu", "clearall", "ustat", "ustatu"}
+    admin_cmds = super_cmds | {"nsmodel", "nstemp", "nstempask", "nsthink", "nsagent", "nssearch", "usagereset"}
     if cmd in admin_cmds:
-        if cmd in {"del", "delnav", "delcancel", "ph", "phnav", "phdel", "phmenu", "clearall"}:
-            if not is_super_admin(user_id):
-                await q.answer("Нет доступа.", show_alert=True)
-                return
-        elif not is_admin(user_id):
+        if cmd in super_cmds and not is_super_admin(user_id):
+            await q.answer("Нет доступа.", show_alert=True)
+            return
+        if cmd not in super_cmds and not is_admin(user_id):
             await q.answer("Нет доступа.", show_alert=True)
             return
     await q.answer()
     async with chat_lock(context, chat_id):
         try:
+            if cmd == "chsw" and len(parts) == 2:
+                ok = await asyncio.to_thread(set_active_chat, user_id, parts[1])
+                txt, kb = await asyncio.to_thread(chats_view, user_id)
+                await finish_callback(q, context, ("✅ Переключено.\n" if ok else "⚠️ Чат не найден.\n") + txt, kb)
+                return
+            if cmd == "chnew":
+                cid = await asyncio.to_thread(create_chat, user_id)
+                txt, kb = await asyncio.to_thread(chats_view, user_id)
+                head = "➕ Чат создан.\n" if cid else f"⚠️ Лимит {MAX_CHATS_PER_USER} чатов.\n"
+                await finish_callback(q, context, head + txt, kb)
+                return
+            if cmd == "chren" and len(parts) == 2:
+                ud["prev_flow"] = ud.get("flow")
+                ud["flow"] = "wait_chat_title"
+                ud["rename_chat"] = parts[1]
+                await finish_callback(q, context, "✏️ Пришли новое название чата сообщением.")
+                return
+            if cmd == "chdel" and len(parts) == 2:
+                ud["pending"] = {"type": "chatdel", "chat": parts[1]}
+                await finish_callback(q, context, "🗑 Удалить чат со всей историей и картинками?", CONFIRM_KB)
+                return
+            if cmd == "ustat" and len(parts) == 2:
+                txt, kb = await asyncio.to_thread(user_stats_list, int(parts[1]))
+                await finish_callback(q, context, txt, kb)
+                return
+            if cmd == "ustatu" and len(parts) == 2:
+                txt, kb = await asyncio.to_thread(user_stats_view, int(parts[1]))
+                await finish_callback(q, context, txt, kb)
+                return
             if cmd == "nsback":
                 if ud.get("flow") == "neuro":
                     await safe_delete(context, chat_id, q.message.message_id)
                     await context.bot.send_message(chat_id, "🤖 Нейрофей слушает.", reply_markup=NEURO_KB)
                 else:
-                    kb = ADMIN_SUPER_KB if is_super_admin(user_id) else ADMIN_LITE_KB
-                    await finish_callback(q, context, "🛠 Админ-панель:", kb)
+                    await finish_callback(q, context, "🛠 Админ-панель:",
+                                          ADMIN_SUPER_KB if is_super_admin(user_id) else ADMIN_LITE_KB)
                 return
             if cmd in {"nsmodel", "nstemp", "nstempask", "nsthink", "nsagent", "nssearch"}:
                 s = get_user_settings(user_id)
@@ -4145,7 +4271,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 elif cmd == "nstempask":
                     ud["prev_flow"] = ud.get("flow")
                     ud["flow"] = "wait_temp"
-                    await finish_callback(q, context, "🌡 Пришли число температуры от 0 до 2 (например 0.7).")
+                    await finish_callback(q, context, "🌡 Пришли число от 0 до 2 (например 0.7).")
                     return
                 elif cmd == "nsthink":
                     update_user_settings(user_id, thinking=not s["thinking"])
@@ -4158,7 +4284,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 return
             if cmd == "usagereset":
                 ud["pending"] = {"type": "usagereset"}
-                await finish_callback(q, context, "♻️ Обнулить все счётчики токенов и стоимости?", CONFIRM_KB)
+                await finish_callback(q, context, "♻️ Обнулить все счётчики токенов (общие и по юзерам)?", CONFIRM_KB)
                 return
             if cmd in {"pick", "del"} and len(parts) == 3:
                 mode = "pick" if cmd == "pick" else "del"
@@ -4166,25 +4292,22 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 files = await asyncio.to_thread(list_templates)
                 index = page * PAGE_SIZE + offset
                 if index >= len(files) or not os.path.exists(files[index]):
-                    await finish_callback(q, context, "⚠️ Шаблон уже удалён. Открой список заново.")
+                    await finish_callback(q, context, "⚠️ Шаблон уже удалён.")
                     return
                 path = files[index]
                 if mode == "pick":
                     ud["chosen_template"] = path
                     ud["flow"] = "caption"
                     await safe_delete(context, chat_id, q.message.message_id)
-                    await context.bot.send_message(
-                        chat_id,
-                        f"✅ Выбран шаблон №{index + 1}. Какую надпись поставить?\n" + CAPTION_HELP,
-                        reply_markup=CAPTION_KB,
-                    )
+                    await context.bot.send_message(chat_id, f"✅ Выбран шаблон №{index + 1}.\n" + CAPTION_HELP,
+                                                   reply_markup=CAPTION_KB)
                 else:
                     ud["pending"] = {"type": "template", "path": path, "number": index + 1}
                     await finish_callback(q, context, f"🗑 Удалить шаблон №{index + 1}?", CONFIRM_KB)
                 return
             if cmd in {"picknav", "delnav"} and len(parts) == 2:
-                mode = "pick" if cmd == "picknav" else "del"
-                await show_template_page(context, chat_id, mode, int(parts[1]), q.message.message_id)
+                await show_template_page(context, chat_id, "pick" if cmd == "picknav" else "del",
+                                         int(parts[1]), q.message.message_id)
                 return
             if cmd in {"pickcancel", "delcancel"}:
                 ud.pop("chosen_template", None)
@@ -4197,62 +4320,60 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await send_phrase_menu(context, chat_id)
                 return
             if cmd == "ph" and len(parts) == 3:
-                kind = parts[1] if parts[1] in {"top", "bottom"} else "top"
-                text, kb = phrase_page_view(kind, int(parts[2]))
-                await finish_callback(q, context, text, kb)
+                txt, kb = phrase_page_view(parts[1] if parts[1] in {"top", "bottom"} else "top", int(parts[2]))
+                await finish_callback(q, context, txt, kb)
                 return
             if cmd == "phnav" and len(parts) == 3:
-                text, kb = phrase_page_view(parts[1], int(parts[2]))
-                await finish_callback(q, context, text, kb)
+                txt, kb = phrase_page_view(parts[1], int(parts[2]))
+                await finish_callback(q, context, txt, kb)
                 return
             if cmd == "phdel" and len(parts) == 3:
-                kind = parts[1]
-                index = int(parts[2])
+                kind, index = parts[1], int(parts[2])
                 phrases = get_phrases(kind)
                 if index < 0 or index >= len(phrases):
                     await finish_callback(q, context, "⚠️ Фраза уже изменена.")
                     return
-                phrase = phrases[index]
-                ud["pending"] = {"type": "phrase", "kind": kind, "phrase": phrase}
-                await finish_callback(q, context, f"🗑 Удалить фразу?\n«{phrase}»", CONFIRM_KB)
+                ud["pending"] = {"type": "phrase", "kind": kind, "phrase": phrases[index]}
+                await finish_callback(q, context, f"🗑 Удалить фразу?\n«{phrases[index]}»", CONFIRM_KB)
                 return
             if cmd == "clearall":
                 ud["pending"] = {"type": "clear"}
                 await finish_callback(q, context, "⚠️ Удалить все шаблоны?", CONFIRM_KB)
                 return
             if cmd == "cancelconfirm":
-                ud.pop("pending", None)
-                await finish_callback(q, context, "❌ Отменено.")
+                pending = ud.pop("pending", None)
+                if pending and pending.get("type") == "chatdel":
+                    txt, kb = await asyncio.to_thread(chats_view, user_id)
+                    await finish_callback(q, context, "❌ Отменено.\n" + txt, kb)
+                else:
+                    await finish_callback(q, context, "❌ Отменено.")
                 return
             if cmd == "confirm":
                 pending = ud.pop("pending", None)
                 if not pending:
                     await finish_callback(q, context, "⚠️ Нет действия для подтверждения.")
                     return
-                kind_action = pending.get("type")
-                if kind_action == "phrase":
+                action = pending.get("type")
+                if action == "chatdel":
+                    await asyncio.to_thread(delete_chat, user_id, pending["chat"])
+                    txt, kb = await asyncio.to_thread(chats_view, user_id)
+                    await finish_callback(q, context, "🗑 Чат удалён.\n" + txt, kb)
+                elif action == "phrase":
                     ok = await asyncio.to_thread(delete_phrase_sync, pending["kind"], pending["phrase"])
-                    text, kb = phrase_page_view(pending["kind"], 0)
-                    await finish_callback(
-                        q, context,
-                        ("✅ Удалено.\n" if ok else "⚠️ Фраза уже удалена.\n") + text, kb,
-                    )
-                elif kind_action == "template":
+                    txt, kb = phrase_page_view(pending["kind"], 0)
+                    await finish_callback(q, context, ("✅ Удалено.\n" if ok else "⚠️ Уже удалено.\n") + txt, kb)
+                elif action == "template":
                     await asyncio.to_thread(delete_template_file, pending["path"])
-                    await finish_callback(
-                        q, context,
-                        f"🗑 Шаблон №{pending['number']} удалён.\n"
-                        f"Осталось: {len(await asyncio.to_thread(list_templates))}",
-                    )
-                elif kind_action == "clear":
+                    await finish_callback(q, context, f"🗑 Шаблон №{pending['number']} удалён.")
+                elif action == "clear":
                     count = await asyncio.to_thread(clear_all_templates)
                     await finish_callback(q, context, f"🗑 Удалено шаблонов: {count}.")
-                elif kind_action == "broadcast":
+                elif action == "broadcast":
                     spawn_background(context, broadcast_worker(context, chat_id, pending["text"]))
                     await finish_callback(q, context, "📢 Рассылка запущена в фоне.")
-                elif kind_action == "usagereset":
+                elif action == "usagereset":
                     await asyncio.to_thread(usage_reset)
-                    await finish_callback(q, context, "♻️ Счётчики токенов обнулены.")
+                    await finish_callback(q, context, "♻️ Счётчики обнулены.")
                 else:
                     await finish_callback(q, context, "⚠️ Неизвестное действие.")
                 return
@@ -4266,36 +4387,28 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         except Exception:
             await finish_callback(q, context, "❌ Внутренняя ошибка. Попробуй /start.")
 
+
 async def memo_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     if isinstance(update, Update) and update.effective_message:
         try:
-            await update.effective_message.reply_text("❌ Произошла внутренняя ошибка. Попробуй /start.")
+            await update.effective_message.reply_text("❌ Внутренняя ошибка. Попробуй /start.")
         except TelegramError:
             pass
 
-def remove_old_logs() -> None:
-    for name in ("bot.log", "bot.log.1", "bot.log.2", "bot.log.3", "bot.log.4", "bot.log.5"):
-        try:
-            path = os.path.join(DATA_DIR, name)
-            if os.path.exists(path):
-                os.remove(path)
-        except OSError:
-            pass
 
 def prepare_environment() -> None:
     setup_dirs()
-    remove_old_logs()
+    for name in ("bot.log", "bot.log.1", "bot.log.2", "bot.log.3"):
+        remove_file(os.path.join(DATA_DIR, name))
+
 
 def restore_templates_from_supabase() -> int:
-    if not (SUPABASE_ENABLED and SUPABASE_RESTORE):
-        return 0
-    if list_templates():
+    if not (SUPABASE_ENABLED and SUPABASE_RESTORE) or list_templates():
         return 0
     if not sb_ensure_bucket():
         return 0
-    objects = sb_list_sync("templates")
     restored = 0
-    for obj in objects:
+    for obj in sb_list_sync("templates"):
         name = os.path.basename(obj)
         if not name.lower().endswith((".jpg", ".jpeg", ".png")):
             continue
@@ -4313,6 +4426,38 @@ def restore_templates_from_supabase() -> int:
     invalidate_template_cache()
     return restored
 
+
+def rebuild_chats_index() -> None:
+    with CHATS_LOCK:
+        changed = False
+        for uid_str, entry in list(_CHATS_INDEX.items()):
+            if not isinstance(entry, dict) or "chats" not in entry:
+                _CHATS_INDEX[uid_str] = {"active": None, "chats": {}}
+                changed = True
+        try:
+            files = os.listdir(CONTEXT_DIR)
+        except OSError:
+            files = []
+        for fname in files:
+            if not fname.endswith(".json"):
+                continue
+            stem = fname[:-5]
+            if "_" not in stem:
+                continue
+            uid_str, cid = stem.split("_", 1)
+            if not uid_str.lstrip("-").isdigit():
+                continue
+            entry = _CHATS_INDEX.setdefault(uid_str, {"active": None, "chats": {}})
+            if cid not in entry["chats"]:
+                entry["chats"][cid] = _new_chat_meta(f"Чат {len(entry['chats']) + 1}")
+                changed = True
+            if not entry.get("active"):
+                entry["active"] = cid
+                changed = True
+        if changed:
+            _index_save()
+
+
 async def warmup_caches() -> None:
     try:
         if await asyncio.to_thread(restore_phrases_from_supabase):
@@ -4322,22 +4467,19 @@ async def warmup_caches() -> None:
     try:
         restored = await asyncio.to_thread(restore_templates_from_supabase)
         if restored:
-            print(f"☁️ Восстановлено шаблонов из Supabase: {restored}", flush=True)
+            print(f"☁️ Восстановлено шаблонов: {restored}", flush=True)
     except Exception:
         pass
     try:
         restore_admins_from_supabase()
-        print(f"👮 Админов загружено: {len(ADMIN_IDS)}", flush=True)
     except Exception:
         pass
-    
-    # Load persisted contexts
     try:
-        load_context_from_disk()
-        print(f"💾 Загружено контекстов пользователей: {len(NEURO_HISTORIES)}", flush=True)
-    except Exception as e:
-        print(f"⚠️ Ошибка загрузки контекстов: {e}", flush=True)
-
+        await asyncio.to_thread(rebuild_chats_index)
+        total_chats = sum(len(e.get("chats", {})) for e in _CHATS_INDEX.values())
+        print(f"💾 Чатов в хранилище: {total_chats} у {len(_CHATS_INDEX)} пользователей", flush=True)
+    except Exception:
+        pass
     try:
         files = await asyncio.to_thread(list_templates)
     except Exception:
@@ -4353,17 +4495,16 @@ async def warmup_caches() -> None:
         except Exception:
             continue
 
+
 async def health_handler(request):
     from aiohttp import web
-    return web.Response(
-        text="OK", content_type="text/plain",
-        headers={"Cache-Control": "no-store", "Connection": "keep-alive"},
-    )
+    return web.Response(text="OK", content_type="text/plain",
+                        headers={"Cache-Control": "no-store", "Connection": "keep-alive"})
+
 
 async def start_health_server() -> None:
-    port_env = os.getenv("PORT", "10000").strip()
     try:
-        port = int(port_env)
+        port = int(os.getenv("PORT", "10000").strip())
     except ValueError:
         return
     from aiohttp import web
@@ -4374,21 +4515,13 @@ async def start_health_server() -> None:
     app.router.add_route("*", "/{tail:.*}", health_handler)
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=1.0)
     await runner.setup()
-    site = web.TCPSite(runner, host="0.0.0.0", port=port, reuse_address=True)
-    await site.start()
-    print(f"✅ Health на :{port} (/health, /ping) — для UptimeRobot", flush=True)
+    await web.TCPSite(runner, host="0.0.0.0", port=port, reuse_address=True).start()
+    print(f"✅ Health на :{port}", flush=True)
+
 
 def build_memo_app() -> Application:
-    app = (
-        Application.builder()
-        .token(MEMO_TOKEN)
-        .concurrent_updates(32)
-        .read_timeout(30)
-        .write_timeout(90)
-        .connect_timeout(10)
-        .pool_timeout(10)
-        .build()
-    )
+    app = (Application.builder().token(MEMO_TOKEN).concurrent_updates(32)
+           .read_timeout(30).write_timeout(120).connect_timeout(10).pool_timeout(10).build())
     app.add_handler(CommandHandler(["start", "help"], start))
     app.add_handler(CommandHandler("meme", cmd_meme))
     app.add_handler(CommandHandler("ai", cmd_ai))
@@ -4401,16 +4534,14 @@ def build_memo_app() -> Application:
     app.add_error_handler(memo_error_handler)
     return app
 
+
 async def run_all() -> None:
     await asyncio.to_thread(prepare_environment)
-    print("⏳ Открываю порт для Render...", flush=True)
     await start_health_server()
-    print("✅ Порт открыт!", flush=True)
     await warmup_caches()
     global MEMO_TOKEN
     if not MEMO_TOKEN or len(MEMO_TOKEN) < 20:
-        print("❌ КРИТИЧЕСКАЯ ОШИБКА: токен не задан или слишком короткий!", flush=True)
-        print("👉 Проверь переменную BOT_TOKEN в окружении.", flush=True)
+        print("❌ Токен не задан. Проверь BOT_TOKEN.", flush=True)
         await asyncio.Event().wait()
         return
     apps = [build_memo_app()]
@@ -4421,33 +4552,34 @@ async def run_all() -> None:
             initialized.append(app)
         await apps[0].bot.set_my_commands([
             BotCommand("start", "Запустить бота"),
-            BotCommand("help", "Справка по боту"),
-            BotCommand("meme", "Мем: /meme или /meme ВЕРХ | НИЗ"),
-            BotCommand("ai", "Нейро-мем по случайному шаблону"),
-            BotCommand("ask", "Нейрофей: /ask вопрос (можно с файлом или картинками)"),
-            BotCommand("reset", "Очистить контекст Нейрофея"),
-            BotCommand("addadmin", "Назначить админа (только супер-админ)"),
-            BotCommand("rmadmin", "Снять админа (только супер-админ)"),
+            BotCommand("help", "Справка"),
+            BotCommand("meme", "Мем: /meme ВЕРХ | НИЗ"),
+            BotCommand("ai", "Нейро-мем"),
+            BotCommand("ask", "Нейрофей: /ask вопрос"),
+            BotCommand("reset", "Очистить текущий чат"),
+            BotCommand("addadmin", "Назначить админа"),
+            BotCommand("rmadmin", "Снять админа"),
         ])
         for app in apps:
             await app.start()
             await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         s = get_user_settings(SUPER_ADMIN)
-        heic_status = "вкл" if HEIC_SUPPORTED else "выкл (нет lib)"
         print(
-            f"✅ Мемофей v10.9 запущен. Нейрофей: {provider_config(s)['label']}. "
-            f"Супер-админ: {SUPER_ADMIN}. Всего админов: {len(ADMIN_IDS)}. "
-            f"Apilsin: {'ключ задан' if APILSIN_API_KEY else 'ключа нет'}. "
-            f"Tavily: {'ключ задан' if TAVILY_API_KEY else 'ключа нет'}. "
-            f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}. "
-            f"HEIC Support: {heic_status}. "
-            f"Документы: PDF ✓, docx {'✓' if has_docx() else '✗'}, "
-            f"xlsx {'✓' if has_xlsx() else '✗'}, pptx {'✓' if has_pptx() else '✗'}, html/txt/md/csv/json/zip ✓. "
-            f"AI_CONCURRENCY={AI_CONCURRENCY}. Остановка — Ctrl+C.",
+            f"✅ Мемофей v10.10. Хранилище: {DATA_DIR}. Модель: {provider_config(s)['label']}. "
+            f"Админов: {len(ADMIN_IDS)}. Чатов на юзера: {MAX_CHATS_PER_USER}. "
+            f"HEIC: {'вкл' if HEIC_SUPPORTED else 'выкл'}. "
+            f"docx {'✓' if has_docx() else '✗'} xlsx {'✓' if has_xlsx() else '✗'} pptx {'✓' if has_pptx() else '✗'}. "
+            f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}.",
             flush=True,
         )
         await asyncio.Event().wait()
     finally:
+        with CONTEXT_LOCK:
+            for key, ctx in list(_CONTEXT_CACHE.items()):
+                try:
+                    save_json(os.path.join(CONTEXT_DIR, f"{key}.json"), _serialize_context(ctx))
+                except Exception:
+                    pass
         for app in reversed(initialized):
             try:
                 if app.updater and app.updater.running:
@@ -4465,28 +4597,15 @@ async def run_all() -> None:
                 pass
         SESSION.close()
 
+
 def main() -> None:
     global MEMO_TOKEN
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
-    raw_bot = os.getenv("BOT_TOKEN")
-    raw_memo = os.getenv("MEMO_TOKEN")
-    token = ""
-    src = "default-in-code"
-    if raw_bot is not None:
-        token = raw_bot.strip().strip('"\'')
-        src = "env BOT_TOKEN"
-    elif raw_memo is not None:
-        token = raw_memo.strip().strip('"\'')
-        src = "env MEMO_TOKEN"
-    elif MEMO_TOKEN:
-        token = MEMO_TOKEN.strip().strip('"\'')
-        src = "default-in-code"
+    token = (os.getenv("BOT_TOKEN") or os.getenv("MEMO_TOKEN") or MEMO_TOKEN or "").strip().strip('"\'')
     print("=" * 60, flush=True)
-    print(f"🔑 Источник токена: {src}", flush=True)
     print(f"🔑 Длина токена: {len(token)}", flush=True)
-    if token:
-        print(f"🔑 Превью токена: {token[:6]}…{token[-4:]}", flush=True)
+    print(f"💾 DATA_DIR: {DATA_DIR}", flush=True)
     print("=" * 60, flush=True)
     MEMO_TOKEN = token
     while True:
@@ -4496,11 +4615,12 @@ def main() -> None:
         except (KeyboardInterrupt, SystemExit):
             return
         except Exception as exc:
-            print(f"⚠️ Сбой процесса: {str(exc)[:200]}. Перезапуск через 10 секунд…", flush=True)
+            print(f"⚠️ Сбой: {str(exc)[:200]}. Перезапуск через 10 секунд…", flush=True)
             try:
                 time.sleep(10)
             except KeyboardInterrupt:
                 return
+
 
 if __name__ == "__main__":
     main()
