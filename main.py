@@ -1487,8 +1487,8 @@ def neuro_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         f"Библиотеки: {'docx ✓' if has_docx() else 'docx ✗'} · "
         f"{'xlsx ✓' if has_xlsx() else 'xlsx ✗'} · {'pptx ✓' if has_pptx() else 'pptx ✗'}",
         "",
-        "Картинки (вкл. HEIC) хранятся в исходном качестве в твоём контексте.",
-        "«🧹 Очистить контекст» удаляет их у тебя, у других свой контекст.",
+        "Картинки хранятся в исходном качестве в твоём контексте.",
+        "«🧹 Очистить контекст» удаляет их.",
     ]
     if admin:
         lines.append(f"Поиск Tavily: {'включён 🌐' if s['search'] else 'выключен'}" + ("" if TAVILY_API_KEY else " ⚠️ ключ не задан"))
