@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v10.11: persistent context in Supabase, full resolution for PPTX only."""
+"""Memofey v10.12: text-only presentations and documents without images."""
 from __future__ import annotations
 
 import asyncio
@@ -133,6 +133,12 @@ TELEGRAM_FILE_LIMIT = 49 * 1024 * 1024
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
 LAST_DOC_KEEP_BYTES = int(os.getenv("LAST_DOC_KEEP_BYTES", str(12 * 1024 * 1024)))
 
+SLIDE_ACCENT = os.getenv("SLIDE_ACCENT", "1F4E79").strip() or "1F4E79"
+SLIDE_BG = os.getenv("SLIDE_BG", "FFFFFF").strip() or "FFFFFF"
+SLIDE_TEXT = os.getenv("SLIDE_TEXT", "222222").strip() or "222222"
+SLIDE_MAX_BULLETS = int(os.getenv("SLIDE_MAX_BULLETS", "9"))
+SLIDE_DEFAULT_COUNT = int(os.getenv("SLIDE_DEFAULT_COUNT", "8"))
+
 POLLINATIONS_IMAGE_URL = os.getenv("POLLINATIONS_IMAGE_URL", "https://image.pollinations.ai/prompt/").rstrip("/") + "/"
 POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
 GEN_WIDTH = int(os.getenv("GEN_WIDTH", "1280"))
@@ -197,7 +203,7 @@ SEARCH_SYSTEM_SUFFIX = (
 )
 
 RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.11"}
+HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.12"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
@@ -1654,6 +1660,7 @@ def neuro_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         "",
         "Документы собираются автоматически по тексту запроса:",
         "pdf, docx, xlsx, pptx, html, txt, md, csv, json, zip.",
+        "Презентации и документы можно делать чисто текстовыми, без картинок.",
         f"Библиотеки: docx {'✓' if has_docx() else '✗'} · xlsx {'✓' if has_xlsx() else '✗'} · "
         f"pptx {'✓' if has_pptx() else '✗'} · HEIC {'✓' if HEIC_SUPPORTED else '✗'}",
         "",
@@ -1920,19 +1927,41 @@ NEURO_SYSTEM_PROMPT = (
 
 AGENT_SYSTEM_PROMPT = (
     "Ты — Нейрофей в режиме агента. Отвечай на русском языке.\n"
-    "Если нужен файл (код, страница, скрипт, таблица) — верни его строго так:\n"
+    "Если нужен файл с кодом, страницей или скриптом — верни его строго так:\n"
     "===FILE: имя_файла.расширение===\nполное содержимое\n===END===\n"
     "Содержимое полное и рабочее, без заглушек. Вне блоков — 1-3 предложения пояснения без markdown.\n"
     "Присланный файл дан блоком [ФАЙЛ имя] ... [КОНЕЦ ФАЙЛА имя]. Если просят исправить — верни ПОЛНЫЙ файл.\n"
-    "ДОКУМЕНТЫ ИЗ ИЗОБРАЖЕНИЙ:\n"
-    "Изображения контекста перечислены строкой [ИЗОБРАЖЕНИЯ В КОНТЕКСТЕ: 1) имя, 2) имя ...].\n"
-    "Если просят документ из картинок (PDF, Word/docx, Excel/xlsx, PowerPoint/pptx, HTML, TXT, MD, CSV, ZIP) — "
-    "не пиши код, верни блок сборки:\n"
-    "===DOC: имя_файла.расширение | all===\n===END===\n"
-    "Расширение по запросу пользователя, по умолчанию .pdf. Вместо all можно номера и диапазоны (1,3,2 или 1-4).\n"
-    "Текстовые страницы добавляй внутри блока DOC секциями:\n"
-    "===TEXTPAGE: Заголовок===\nтекст\n===END===\n"
-    "Если просят просто описать картинки — отвечай текстом без блоков."
+    "\n"
+    "ДОКУМЕНТЫ И ПРЕЗЕНТАЦИИ:\n"
+    "Ты умеешь собирать документы двух видов: из изображений пользователя и чисто текстовые.\n"
+    "Изображения контекста, если они есть, перечислены строкой [ИЗОБРАЖЕНИЯ В КОНТЕКСТЕ: 1) имя, ...].\n"
+    "Форматы: .pdf, .docx, .xlsx, .pptx, .html, .txt, .md, .csv, .zip.\n"
+    "\n"
+    "ВАРИАНТ 1 — документ из картинок пользователя. Верни блок:\n"
+    "===DOC: имя_файла.pdf | all===\n===END===\n"
+    "Вместо all можно номера и диапазоны (1,3,2 или 1-4).\n"
+    "\n"
+    "ВАРИАНТ 2 — ТЕКСТОВАЯ презентация или документ, картинок нет вообще. "
+    "Так делай, когда просят презентацию, доклад, реферат, отчёт, лекцию на какую-то тему. "
+    "Верни блок DOC и внутри него секции TEXTPAGE — каждая секция это отдельный слайд или страница:\n"
+    "===DOC: имя_файла.pptx===\n"
+    "===TEXTPAGE: Заголовок первого слайда===\n"
+    "- первый пункт\n"
+    "- второй пункт\n"
+    "- третий пункт\n"
+    "===END===\n"
+    "===TEXTPAGE: Заголовок второго слайда===\n"
+    "- пункт\n"
+    "- пункт\n"
+    "===END===\n"
+    "===END===\n"
+    "Правила текстовой презентации: первый слайд титульный (тема и подзаголовок), "
+    "далее содержательные слайды, последний — выводы. "
+    "На слайде 3-6 коротких пунктов, каждый до 90 символов, начинай пункты с дефиса. "
+    "Подпункты начинай с двух пробелов и дефиса. Не пиши на слайде длинные абзацы. "
+    "Количество слайдов бери из запроса пользователя, по умолчанию 8. "
+    "Никаких ссылок на картинки и никаких плейсхолдеров вроде [изображение].\n"
+    "Если просят просто рассказать текстом в чате — отвечай обычным текстом без блоков."
 )
 
 _CONTEXT_CACHE: "OrderedDict[int, dict]" = OrderedDict()
@@ -2124,7 +2153,7 @@ def filter_meta(text: str) -> str:
 
 
 _FILE_BLOCK_RE = re.compile(r"===FILE:\s*(.+?)\s*===\n(.*?)\n?===END===", re.DOTALL)
-_DOC_BLOCK_RE = re.compile(r"===(?:DOC|PDF):\s*(.+?)\s*===\n?(.*?)\n?===END===", re.DOTALL)
+_DOC_BLOCK_RE = re.compile(r"===(?:DOC|PDF|PPTX):\s*(.+?)\s*===\n?(.*?)\n?===END===", re.DOTALL)
 _TEXTPAGE_RE = re.compile(r"===TEXTPAGE:\s*(.*?)\s*===\n?(.*?)\n?===END===", re.DOTALL)
 _UNSAFE_NAME_RE = re.compile(r"[^0-9A-Za-zА-Яа-яЁё ._()\-]+")
 
@@ -2181,8 +2210,13 @@ def parse_page_spec(spec: str, total: int) -> list[int]:
     return order or list(range(total))
 
 
+def _textpage(title: str, body: str) -> dict:
+    return {"kind": "text", "title": (title or "").strip()[:160], "text": (body or "").strip()}
+
+
 def extract_doc_requests(text: str, total_images: int) -> tuple[str, list[dict]]:
     out: list[dict] = []
+    source = text or ""
 
     def repl(m):
         header = (m.group(1) or "").strip()
@@ -2198,15 +2232,16 @@ def extract_doc_requests(text: str, total_images: int) -> tuple[str, list[dict]]
         pages: list[dict] = []
         cursor = 0
         for tm in _TEXTPAGE_RE.finditer(body):
-            for idx in parse_page_spec(body[cursor:tm.start()], total_images):
+            before = body[cursor:tm.start()]
+            for idx in parse_page_spec(before, total_images):
                 pages.append({"kind": "image", "index": idx})
-            pages.append({"kind": "text", "title": (tm.group(1) or "").strip()[:120],
-                          "text": (tm.group(2) or "").strip()})
+            pages.append(_textpage(tm.group(1), tm.group(2)))
             cursor = tm.end()
         tail = _TEXTPAGE_RE.sub("", body[cursor:]).strip()
+        has_text_pages = any(p["kind"] == "text" for p in pages)
         if tail and not re.fullmatch(r"[\d\s,;\-–:]+|all|все|всё|\*", tail, re.IGNORECASE):
-            pages.append({"kind": "text", "title": "", "text": tail})
-        else:
+            pages.append(_textpage("", tail))
+        elif not has_text_pages:
             for idx in parse_page_spec(tail or spec_part, total_images):
                 pages.append({"kind": "image", "index": idx})
         if not pages:
@@ -2214,7 +2249,24 @@ def extract_doc_requests(text: str, total_images: int) -> tuple[str, list[dict]]
         out.append({"name": fname, "pages": pages})
         return ""
 
-    plain = _DOC_BLOCK_RE.sub(repl, text or "")
+    plain = _DOC_BLOCK_RE.sub(repl, source)
+
+    if not out:
+        loose = list(_TEXTPAGE_RE.finditer(source))
+        if loose:
+            pages = [_textpage(tm.group(1), tm.group(2)) for tm in loose]
+            head = source[:loose[0].start()].strip()
+            title_line = ""
+            for line in head.splitlines():
+                clean = line.strip()
+                if clean and len(clean) <= 120:
+                    title_line = clean
+                    break
+            base = sanitize_filename(title_line or "presentation", ".pptx")
+            base = os.path.splitext(base)[0] or "presentation"
+            out.append({"name": base + ".pptx", "pages": pages})
+            plain = _TEXTPAGE_RE.sub("", source)
+
     return re.sub(r"\n{3,}", "\n\n", plain).strip(), out
 
 
@@ -2266,9 +2318,9 @@ def format_install_hint(ext: str) -> str:
 
 
 _FORMAT_PATTERNS = [
-    (".docx", r"(?i)\b(docx|doc|word|ворд\w*|вордовск\w*)\b"),
+    (".pptx", r"(?i)\b(pptx|ppt|powerpoint|паверпоинт|поверпоинт|презентац\w*|слайд\w*|доклад\w*)\b"),
+    (".docx", r"(?i)\b(docx|doc|word|ворд\w*|вордовск\w*|реферат\w*)\b"),
     (".xlsx", r"(?i)\b(xlsx|xls|excel|эксел\w*|ексел\w*)\b"),
-    (".pptx", r"(?i)\b(pptx|ppt|powerpoint|паверпоинт|поверпоинт|презентац\w*|слайд\w*)\b"),
     (".pdf", r"(?i)\b(pdf|пдф)\b|пдф"),
     (".html", r"(?i)\b(html|htm|веб-?страниц\w*|лендинг)\b"),
     (".zip", r"(?i)\b(zip|зип|архив\w*)\b"),
@@ -2280,9 +2332,11 @@ _FORMAT_PATTERNS = [
 _DOC_ACTION_RE = re.compile(
     r"(?i)(сделай|сделать|создай|создать|собери|собрать|склей|склеить|объедини|объединить|"
     r"преврати|конвертируй|сохрани|оформи|сверстай|экспорт\w*|нужен|нужна|нужно|хочу|давай|"
-    r"заверни|упакуй|в один файл|в документ|в файле|в файл)"
+    r"заверни|упакуй|подготовь|напиши|составь|в один файл|в документ|в файле|в файл)"
 )
-_DOC_NOUN_RE = re.compile(r"(?i)(документ\w*|файл\w*|презентац\w*|таблиц\w*|отч[её]т\w*|альбом\w*|книг\w*|слайд\w*)")
+_DOC_NOUN_RE = re.compile(
+    r"(?i)(документ\w*|файл\w*|презентац\w*|таблиц\w*|отч[её]т\w*|альбом\w*|книг\w*|слайд\w*|доклад\w*|реферат\w*)"
+)
 
 
 def detect_document_format(text: str) -> str | None:
@@ -2298,6 +2352,24 @@ def detect_document_format(text: str) -> str | None:
         if re.search(pattern, t) and action:
             return ext
     return None
+
+
+def wants_images_from_user(text: str) -> bool:
+    return bool(re.search(
+        r"(?i)(из\s+(этих\s+)?(фото|картин|изображен|фоток)|мои\s+(фото|картинк)|"
+        r"приложенн\w+|присланн\w+|эти\s+(фото|картинки|снимки)|скан\w*)",
+        text or "",
+    ))
+
+
+_SLIDE_COUNT_RE = re.compile(r"(?i)(\d{1,2})\s*(?:слайд\w*|страниц\w*|штук)")
+
+
+def requested_slide_count(text: str) -> int:
+    m = _SLIDE_COUNT_RE.search(text or "")
+    if m:
+        return max(3, min(30, int(m.group(1))))
+    return SLIDE_DEFAULT_COUNT
 
 
 _RENAME_RE = re.compile(
@@ -2337,7 +2409,6 @@ def prepare_image_payload(raw: bytes) -> dict | None:
             "store": store,
             "b64": base64.b64encode(vbuf.getvalue()).decode("utf-8"),
             "size": store.size,
-            "original_size": original.size,
         }
     except Exception:
         return None
@@ -2361,6 +2432,21 @@ def jpeg_stream(img: Image.Image, quality: int = 90) -> BytesIO:
     return buf
 
 
+def split_bullet_lines(body: str) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for raw in (body or "").splitlines():
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        level = 1 if indent >= 2 else 0
+        line = raw.strip()
+        line = re.sub(r"^[-*•·—–]\s*", "", line)
+        line = re.sub(r"^\d+[.)]\s*", "", line)
+        if line:
+            out.append((level, line[:220]))
+    return out
+
+
 def render_text_page(title: str, body: str) -> Image.Image:
     width, height = 1240, 1754
     img = Image.new("RGB", (width, height), (255, 255, 255))
@@ -2377,14 +2463,12 @@ def render_text_page(title: str, body: str) -> Image.Image:
         y += 44
     font = get_text_font(DOC_TEXT_FONT_SIZE)
     line_h = int(DOC_TEXT_FONT_SIZE * 1.45)
-    for paragraph in (body or "").splitlines():
-        if not paragraph.strip():
-            y += line_h // 2
-            continue
-        for line in wrap_text(draw, paragraph, font, max_w):
+    for level, line in split_bullet_lines(body) or [(0, x) for x in (body or "").splitlines() if x.strip()]:
+        prefix = "• " if level == 0 else "   – "
+        for wrapped in wrap_text(draw, prefix + line, font, max_w):
             if y + line_h > height - margin:
                 return img
-            draw.text((margin, y), line, font=font, fill=(25, 25, 25))
+            draw.text((margin, y), wrapped, font=font, fill=(25, 25, 25))
             y += line_h
     return img
 
@@ -2439,8 +2523,18 @@ def build_docx(pages: list[dict], images: list[dict]) -> bytes:
         if page["kind"] == "text":
             if page.get("title"):
                 document.add_heading(page["title"], level=1)
-            for paragraph in (page.get("text") or "").split("\n"):
-                document.add_paragraph(paragraph)
+            bullets = split_bullet_lines(page.get("text") or "")
+            if bullets:
+                for level, line in bullets:
+                    style = "List Bullet" if level == 0 else "List Bullet 2"
+                    try:
+                        document.add_paragraph(line, style=style)
+                    except Exception:
+                        document.add_paragraph(("• " if level == 0 else "   – ") + line)
+            else:
+                for paragraph in (page.get("text") or "").split("\n"):
+                    if paragraph.strip():
+                        document.add_paragraph(paragraph)
             added += 1
             continue
         img = load_doc_image(images[page["index"]]["store"])
@@ -2471,7 +2565,7 @@ def build_xlsx(pages: list[dict], images: list[dict]) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "Document"
-    ws.column_dimensions["A"].width = 30
+    ws.column_dimensions["A"].width = 40
     ws.column_dimensions["B"].width = 120
     row = 1
     added = 0
@@ -2482,8 +2576,8 @@ def build_xlsx(pages: list[dict], images: list[dict]) -> bytes:
                 if page.get("title"):
                     ws.cell(row=row, column=1, value=page["title"])
                     row += 1
-                for line in (page.get("text") or "").split("\n"):
-                    ws.cell(row=row, column=1, value=line[:32000])
+                for level, line in split_bullet_lines(page.get("text") or ""):
+                    ws.cell(row=row, column=1, value=("    " if level else "") + line[:32000])
                     row += 1
                 row += 1
                 added += 1
@@ -2516,9 +2610,41 @@ def build_xlsx(pages: list[dict], images: list[dict]) -> bytes:
                 pass
 
 
+def _hex_rgb(value: str, fallback: tuple[int, int, int]):
+    from pptx.dml.color import RGBColor
+
+    try:
+        clean = value.strip().lstrip("#")
+        if len(clean) == 6:
+            return RGBColor(int(clean[0:2], 16), int(clean[2:4], 16), int(clean[4:6], 16))
+    except Exception:
+        pass
+    return RGBColor(*fallback)
+
+
+def _slide_body_size(bullets: list[tuple[int, str]]) -> int:
+    count = len(bullets)
+    longest = max((len(t) for _, t in bullets), default=0)
+    size = 24
+    if count > 6:
+        size = 20
+    if count > 8:
+        size = 18
+    if longest > 110:
+        size = min(size, 19)
+    if longest > 160:
+        size = min(size, 17)
+    return size
+
+
 def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
     from pptx import Presentation
     from pptx.util import Inches, Pt
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+
+    accent = _hex_rgb(SLIDE_ACCENT, (31, 78, 121))
+    bg = _hex_rgb(SLIDE_BG, (255, 255, 255))
+    body_color = _hex_rgb(SLIDE_TEXT, (34, 34, 34))
 
     prs = Presentation()
     prs.slide_width = Inches(13.333)
@@ -2526,30 +2652,97 @@ def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
     blank = prs.slide_layouts[6]
     sw, sh = prs.slide_width, prs.slide_height
     added = 0
-    for page in pages:
+    total = len(pages)
+
+    for index, page in enumerate(pages, start=1):
         slide = prs.slides.add_slide(blank)
+        try:
+            slide.background.fill.solid()
+            slide.background.fill.fore_color.rgb = bg
+        except Exception:
+            pass
+
         if page["kind"] == "text":
-            top = Inches(0.5)
-            if page.get("title"):
-                box = slide.shapes.add_textbox(Inches(0.6), top, sw - Inches(1.2), Inches(1.0))
-                tf = box.text_frame
-                tf.word_wrap = True
-                tf.text = page["title"]
-                tf.paragraphs[0].font.size = Pt(32)
-                tf.paragraphs[0].font.bold = True
-                top = Inches(1.7)
-            box = slide.shapes.add_textbox(Inches(0.6), top, sw - Inches(1.2), sh - top - Inches(0.5))
-            tf = box.text_frame
+            title = (page.get("title") or "").strip()
+            bullets = split_bullet_lines(page.get("text") or "")
+            is_title_slide = index == 1 and len(bullets) <= 3
+
+            bar = slide.shapes.add_textbox(Inches(0.0), Inches(0.0), sw, Inches(1.35))
+            try:
+                bar.fill.solid()
+                bar.fill.fore_color.rgb = accent
+                bar.line.fill.background()
+            except Exception:
+                pass
+            tf = bar.text_frame
             tf.word_wrap = True
-            lines = (page.get("text") or "").split("\n")
-            tf.text = lines[0] if lines else ""
-            tf.paragraphs[0].font.size = Pt(18)
-            for line in lines[1:40]:
-                p = tf.add_paragraph()
-                p.text = line
-                p.font.size = Pt(18)
+            tf.margin_left = Inches(0.55)
+            tf.margin_right = Inches(0.55)
+            tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+            tf.text = title or f"Слайд {index}"
+            p = tf.paragraphs[0]
+            p.alignment = PP_ALIGN.LEFT
+            p.font.size = Pt(30 if len(title) < 60 else 24)
+            p.font.bold = True
+            p.font.color.rgb = _hex_rgb("FFFFFF", (255, 255, 255))
+            p.font.name = "Calibri"
+
+            if bullets:
+                body = slide.shapes.add_textbox(Inches(0.7), Inches(1.75),
+                                                sw - Inches(1.4), sh - Inches(2.5))
+                btf = body.text_frame
+                btf.word_wrap = True
+                btf.clear()
+                size = _slide_body_size(bullets)
+                for i, (level, line) in enumerate(bullets[:SLIDE_MAX_BULLETS]):
+                    para = btf.paragraphs[0] if i == 0 else btf.add_paragraph()
+                    para.text = ("• " if level == 0 else "– ") + line
+                    para.level = min(level, 4)
+                    para.alignment = PP_ALIGN.LEFT
+                    para.space_after = Pt(10)
+                    para.font.size = Pt(size if level == 0 else size - 2)
+                    para.font.color.rgb = body_color
+                    para.font.name = "Calibri"
+            elif page.get("text"):
+                body = slide.shapes.add_textbox(Inches(0.7), Inches(1.75),
+                                                sw - Inches(1.4), sh - Inches(2.5))
+                btf = body.text_frame
+                btf.word_wrap = True
+                btf.clear()
+                lines = [x.strip() for x in page["text"].splitlines() if x.strip()]
+                for i, line in enumerate(lines[:14]):
+                    para = btf.paragraphs[0] if i == 0 else btf.add_paragraph()
+                    para.text = line
+                    para.font.size = Pt(20)
+                    para.font.color.rgb = body_color
+                    para.font.name = "Calibri"
+
+            if is_title_slide:
+                try:
+                    body_shape = slide.shapes[-1]
+                    body_shape.top = Inches(2.6)
+                    for para in body_shape.text_frame.paragraphs:
+                        para.font.size = Pt(26)
+                except Exception:
+                    pass
+
+            num = slide.shapes.add_textbox(sw - Inches(1.5), sh - Inches(0.75), Inches(1.1), Inches(0.45))
+            ntf = num.text_frame
+            ntf.text = f"{index} / {total}"
+            ntf.paragraphs[0].alignment = PP_ALIGN.RIGHT
+            ntf.paragraphs[0].font.size = Pt(12)
+            ntf.paragraphs[0].font.color.rgb = accent
+
+            if page.get("text"):
+                try:
+                    slide.notes_slide.notes_text_frame.text = (
+                        (title + "\n\n" if title else "") + page["text"]
+                    )
+                except Exception:
+                    pass
             added += 1
             continue
+
         img = load_doc_image(images[page["index"]]["store"], PPTX_IMAGE_SIDE)
         if img is None:
             continue
@@ -2564,8 +2757,9 @@ def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
         finally:
             stream.close()
             img.close()
+
     if not added:
-        raise ValueError("нет пригодных страниц")
+        raise ValueError("нет пригодных слайдов")
     buf = BytesIO()
     prs.save(buf)
     return buf.getvalue()
@@ -2586,6 +2780,7 @@ def build_html(pages: list[dict], images: list[dict], title: str) -> bytes:
         "section{background:#1b1b1b;border-radius:14px;padding:18px;margin:0 0 22px}",
         "img{max-width:100%;height:auto;display:block;margin:0 auto;border-radius:10px}",
         "h1{font-size:28px}h2{font-size:22px;margin:0 0 12px}",
+        "ul{margin:0;padding-left:22px;line-height:1.6}li{margin:4px 0}",
         "p{line-height:1.55;white-space:pre-wrap}small{color:#999;display:block;margin-top:10px}",
         "</style></head><body><main>", f"<h1>{html_escape(title)}</h1>",
     ]
@@ -2595,7 +2790,16 @@ def build_html(pages: list[dict], images: list[dict], title: str) -> bytes:
             parts.append("<section>")
             if page.get("title"):
                 parts.append(f"<h2>{html_escape(page['title'])}</h2>")
-            parts.append(f"<p>{html_escape(page.get('text') or '')}</p></section>")
+            bullets = split_bullet_lines(page.get("text") or "")
+            if bullets:
+                parts.append("<ul>")
+                for level, line in bullets:
+                    style = ' style="margin-left:18px"' if level else ""
+                    parts.append(f"<li{style}>{html_escape(line)}</li>")
+                parts.append("</ul>")
+            else:
+                parts.append(f"<p>{html_escape(page.get('text') or '')}</p>")
+            parts.append("</section>")
             added += 1
             continue
         img = load_doc_image(images[page["index"]]["store"])
@@ -2623,8 +2827,12 @@ def build_plain(pages: list[dict], images: list[dict], ext: str) -> bytes:
     for page in pages:
         if page["kind"] == "text":
             if page.get("title"):
-                chunks.append(("# " if ext == ".md" else "") + page["title"])
-            chunks.append(page.get("text") or "")
+                chunks.append(("## " if ext == ".md" else "") + page["title"])
+            bullets = split_bullet_lines(page.get("text") or "")
+            if bullets:
+                chunks.append("\n".join(("  - " if lvl else "- ") + line for lvl, line in bullets))
+            else:
+                chunks.append(page.get("text") or "")
             continue
         counter += 1
         name = images[page["index"]]["name"]
@@ -2728,10 +2936,56 @@ def document_mime(ext: str) -> str:
     }.get(ext, "application/octet-stream")
 
 
+def fallback_text_pages(reply: str, user_text: str, count: int) -> list[dict]:
+    text = clean_response(reply or "")
+    if not text:
+        return []
+    topic = re.sub(r"(?i)^(сделай|создай|собери|подготовь|напиши|составь)\s+", "", (user_text or "").strip())
+    topic = re.sub(r"(?i)\b(презентац\w*|доклад\w*|слайд\w*|pptx|pdf|docx)\b", "", topic).strip(" ,.-")
+    title = (topic or "Презентация")[:90].capitalize()
+
+    blocks: list[tuple[str, list[str]]] = []
+    current_title = ""
+    current_lines: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        heading = re.match(r"^(?:\d+[.)]\s+)?([A-ZА-ЯЁ][^.!?]{2,70}):$", line)
+        if heading:
+            if current_title or current_lines:
+                blocks.append((current_title, current_lines))
+            current_title = heading.group(1).strip()
+            current_lines = []
+            continue
+        current_lines.append(line)
+    if current_title or current_lines:
+        blocks.append((current_title, current_lines))
+
+    pages: list[dict] = [{"kind": "text", "title": title, "text": "- " + (topic or "Обзор темы")}]
+    if len(blocks) >= 2:
+        for head, lines in blocks[:count]:
+            body = "\n".join("- " + re.sub(r"^[-*•]\s*", "", x) for x in lines[:SLIDE_MAX_BULLETS])
+            pages.append({"kind": "text", "title": head or f"Раздел {len(pages)}", "text": body})
+    else:
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+        per = max(2, min(5, len(sentences) // max(1, count - 1) or 3))
+        for i in range(0, len(sentences), per):
+            chunk = sentences[i:i + per]
+            if not chunk:
+                continue
+            head = chunk[0][:70]
+            body = "\n".join("- " + s[:200] for s in chunk)
+            pages.append({"kind": "text", "title": head, "text": body})
+            if len(pages) >= count + 1:
+                break
+    return pages[:count + 2]
+
+
 async def deliver_document(context, chat_id: int, name: str, data: bytes, pages: int, note: str = "") -> bool:
     if len(data) > TELEGRAM_FILE_LIMIT:
         try:
-            await context.bot.send_message(chat_id, "❌ Файл больше 49 МБ. Уменьши число изображений или смени формат.")
+            await context.bot.send_message(chat_id, "❌ Файл больше 49 МБ. Уменьши число страниц или смени формат.")
         except TelegramError:
             pass
         return False
@@ -2772,16 +3026,28 @@ async def assemble_document(context, chat_id: int, user_id: int, name: str,
         ext = ".pdf"
         name = os.path.splitext(name)[0] + ext
     if not format_supported(ext):
+        fallback = ".html" if ext == ".pptx" else ".pdf"
         try:
             if status is not None:
-                await status.edit_text(f"⚠️ Для {ext} нужна библиотека ({format_install_hint(ext)}). Собираю PDF.")
+                await status.edit_text(
+                    f"⚠️ Для {ext} нужна библиотека ({format_install_hint(ext)}). Собираю {fallback.upper()}.")
         except TelegramError:
             pass
-        ext = ".pdf"
+        ext = fallback
         name = os.path.splitext(name)[0] + ext
     resolved, skipped = collect_pages(pages, images)
-    if not resolved:
+    if not resolved and images:
         resolved = [{"kind": "image", "index": i} for i in range(len(images))]
+    if not resolved:
+        message = "❌ Нет содержимого для документа."
+        try:
+            if status is not None:
+                await status.edit_text(message)
+            else:
+                await context.bot.send_message(chat_id, message)
+        except TelegramError:
+            pass
+        return False, message
     note = f"Пропущено страниц: {skipped}. " if skipped else ""
     if len(pages) > DOC_MAX_PAGES:
         note += f"Обрезано до {DOC_MAX_PAGES} страниц."
@@ -3110,7 +3376,7 @@ async def neuro_run(cfg: dict, settings: dict, messages: list, max_tokens: int,
         now = time.monotonic()
         shown = clean_response(text)
         if agent_mode:
-            shown = re.split(r"===(?:FILE|DOC|PDF|TEXTPAGE):", shown)[0].strip() or "📦 Готовлю файлы…"
+            shown = re.split(r"===(?:FILE|DOC|PDF|PPTX|TEXTPAGE):", shown)[0].strip() or "📦 Готовлю документ…"
         if not shown or len(shown) < 40:
             return
         if now - state["last_edit"] < STREAM_EDIT_INTERVAL or len(shown) - state["last_len"] < 20:
@@ -3475,8 +3741,9 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
                                     f"[Прислано изображений: {len(images)} — {names}]", images)
 
         ctx_imgs = await asyncio.to_thread(ctx_images, user_id)
+        image_based = bool(ctx_imgs) and (wants_images_from_user(user_text) or not user_text)
 
-        if requested_ext and ctx_imgs:
+        if requested_ext and image_based:
             status = await message.reply_text(f"📄 Собираю {DOC_FORMATS.get(requested_ext, requested_ext)}…")
             ok, info = await auto_build_document(context, chat_id, user_id, requested_ext, user_text, status)
             await asyncio.to_thread(ctx_append, user_id, "user", user_text or "[запрос документа]")
@@ -3484,8 +3751,7 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
                                     f"[Документ: {info}]" if ok else "[Сборка не удалась]")
             if ok:
                 try:
-                    await status.edit_text(f"✅ Готово: {info}.\nКартинок в контексте: {len(ctx_imgs)}. "
-                                           f"Можно запросить другой формат или переименовать файл.")
+                    await status.edit_text(f"✅ Готово: {info}.\nКартинок в контексте: {len(ctx_imgs)}.")
                 except TelegramError:
                     pass
             return
@@ -3508,13 +3774,15 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
         else:
             display_text = history_text = user_text
 
-        vision_images = ctx_imgs[-NEURO_IMAGE_MAX:]
+        vision_images = ctx_imgs[-NEURO_IMAGE_MAX:] if image_based else []
         if vision_images:
             names = ", ".join(f"{i + 1}) {im['name']} ({im['size'][0]}x{im['size'][1]})"
                               for i, im in enumerate(vision_images))
             display_text += f"\n[ИЗОБРАЖЕНИЯ В КОНТЕКСТЕ: {names}]"
-            if requested_ext:
-                display_text += f"\n[ЗАПРОШЕННЫЙ ФОРМАТ: {requested_ext}]"
+        if requested_ext:
+            display_text += f"\n[ЗАПРОШЕННЫЙ ФОРМАТ: {requested_ext}]"
+            if requested_ext == ".pptx" and not image_based:
+                display_text += f"\n[НУЖНА ТЕКСТОВАЯ ПРЕЗЕНТАЦИЯ, слайдов: {requested_slide_count(user_text)}]"
 
         snapshot = await asyncio.to_thread(ctx_history, user_id)
         if vision_images:
@@ -3543,12 +3811,12 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
         agent_files: list[tuple[str, str]] = []
         doc_reqs: list[dict] = []
         if agent_mode and raw_reply:
-            raw_reply, doc_reqs = extract_doc_requests(raw_reply, len(ctx_imgs))
+            raw_reply, doc_reqs = extract_doc_requests(raw_reply, len(ctx_imgs) if image_based else 0)
             raw_reply, agent_files = extract_agent_files(raw_reply)
         reply = filter_meta(clean_response(raw_reply))
 
         doc_done: list[str] = []
-        if doc_reqs and ctx_imgs:
+        if doc_reqs:
             for req in doc_reqs[:4]:
                 try:
                     await status.edit_text(f"📄 Собираю {req['name']}…")
@@ -3558,10 +3826,26 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
                                                    req.get("pages") or [], ctx_imgs, status)
                 if ok:
                     doc_done.append(info)
-        elif requested_ext and ctx_imgs:
-            ok, info = await auto_build_document(context, chat_id, user_id, requested_ext, user_text, status)
-            if ok:
-                doc_done.append(info)
+        elif requested_ext and not result.get("error"):
+            if image_based and ctx_imgs:
+                ok, info = await auto_build_document(context, chat_id, user_id, requested_ext, user_text, status)
+                if ok:
+                    doc_done.append(info)
+            else:
+                pages = fallback_text_pages(raw_reply or reply, user_text, requested_slide_count(user_text))
+                if pages:
+                    topic = re.sub(r"(?i)^(сделай|создай|собери|подготовь|напиши|составь)\s+", "", user_text)
+                    topic = re.sub(r"(?i)\b(презентац\w*|доклад\w*|слайд\w*|pptx|pdf|docx|html)\b", "", topic)
+                    base = sanitize_filename(topic.strip(" ,.-") or "presentation", requested_ext)
+                    base = os.path.splitext(base)[0] or "presentation"
+                    try:
+                        await status.edit_text(f"📄 Собираю {base}{requested_ext}…")
+                    except TelegramError:
+                        pass
+                    ok, info = await assemble_document(context, chat_id, user_id, base + requested_ext,
+                                                       pages, [], status)
+                    if ok:
+                        doc_done.append(info)
 
         if not reply and not agent_files and not doc_done:
             reason = result.get("error") or "модель не вернула ответ"
@@ -3584,7 +3868,9 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
         await asyncio.to_thread(ctx_append, user_id, "assistant", hist_reply.strip())
 
         body = reply
-        if not body and doc_done:
+        if doc_done and len(hist_reply) > 1500:
+            body = "📄 Готово: " + ", ".join(doc_done)
+        elif not body and doc_done:
             body = "📄 Готово: " + ", ".join(doc_done)
         elif not body and agent_files:
             body = "📦 Файлы готовы:"
@@ -3646,12 +3932,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.clear()
         await track_user(update.effective_user.id)
         await update.effective_message.reply_text(
-            "👋 Привет! Я Memofey v10.11\n"
+            "👋 Привет! Я Memofey v10.12\n"
             "🎭 Шаблоны · 🖼 Выбрать шаблон · 📸 Загрузить\n"
             "🎨 Сгенерировать картинку · ✍️ Добавить фразу · 🧠 Нейросеть\n"
             "🤖 Нейрофей — чат с ИИ: текст, фото (вкл. HEIC), файлы с кодом\n"
-            "📄 Документы из картинок собираются сами: pdf, word, excel, pptx, html, txt, md, csv, zip\n"
-            "🖼 Полное разрешение фото — в презентациях (pptx)\n"
+            "📊 Презентации по тексту: «сделай презентацию про вулканы на 8 слайдов» — без картинок\n"
+            "📄 Документы из твоих фото: pdf, word, excel, pptx, html, txt, md, csv, zip\n"
             "💾 Контекст хранится на сервере и переживает деплой\n"
             "🆘 Техподдержка — связь с админом\n"
             "Своя надпись: ВЕРХ | НИЗ. В группах: /meme, /ai, /ask.",
@@ -4050,8 +4336,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await message.reply_text(
                 f"🤖 Нейрофей на связи ({cfg['label']}{extras_str}).\n"
                 f"Картинок в контексте: {len(imgs)}.\n"
-                "Пришли фото с подписью «сделай pdf / word / excel / pptx / html / zip» — соберу сам.\n"
-                "Полное разрешение фото сохраняется в презентациях (pptx).\n"
+                "📊 Презентация по тексту, без картинок: «сделай презентацию про вулканы на 8 слайдов».\n"
+                "📄 Документ из твоих фото: пришли снимки и напиши «сделай pdf из этих фото».\n"
+                "Также умею word, excel, html, txt, md, csv, zip.\n"
                 "Переименование: «переименуй в \"ДЗ Иванов Тимофей\"».\n"
                 "🧹 Очистить контекст — стереть историю и картинки только у себя.",
                 reply_markup=NEURO_KB,
@@ -4488,12 +4775,11 @@ async def run_all() -> None:
             await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         s = get_user_settings(SUPER_ADMIN)
         print(
-            f"✅ Мемофей v10.11. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
+            f"✅ Мемофей v10.12. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
             f"HEIC: {'вкл' if HEIC_SUPPORTED else 'выкл'}. "
             f"docx {'✓' if has_docx() else '✗'} xlsx {'✓' if has_xlsx() else '✗'} pptx {'✓' if has_pptx() else '✗'}. "
-            f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'} "
-            f"(state {'✓' if STATE_SYNC else '✗'}, contexts {'✓' if CONTEXT_SYNC else '✗'}). "
-            f"PPTX: полное разрешение, прочие форматы до {DOC_IMAGE_SIDE} px.",
+            f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}. "
+            f"Текстовые презентации: {'вкл' if has_pptx() else 'fallback html/pdf'}.",
             flush=True,
         )
         await asyncio.Event().wait()
