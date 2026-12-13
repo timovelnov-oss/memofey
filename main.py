@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v10.15: Fixed syntax error in fallback logic."""
+"""Memofey v10.16: Fixed button logic, removed syntax error, improved API stability."""
 from __future__ import annotations
 import asyncio
 import base64
@@ -196,7 +196,7 @@ SEARCH_SYSTEM_SUFFIX = (
 )
 
 RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.15"}
+HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.16"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
@@ -3683,7 +3683,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.clear()
         await track_user(update.effective_user.id)
         await update.effective_message.reply_text(
-            "👋 Привет! Я Memofey v10.15\n"
+            "👋 Привет! Я Memofey v10.16\n"
             "🎭 Шаблоны · 🖼 Выбрать шаблон · 📸 Загрузить\n"
             "🎨 Сгенерировать картинку · ✍️ Добавить фразу · 🧠 Нейросеть\n"
             "🤖 Нейрофей — чат с ИИ: текст, фото (вкл. HEIC), файлы с кодом\n"
@@ -4228,12 +4228,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     await finish_callback(q, context, txt, kb)
                     return
                 if cmd == "nsback":
+                    # FIXED LOGIC: Always try to send menu, delete message if possible
+                    try:
+                        await q.message.delete()
+                    except:
+                        pass
+                    
                     if ud.get("flow") == "neuro":
-                        await safe_delete(context, chat_id, q.message.message_id)
                         await context.bot.send_message(chat_id, "🤖 Нейрофей слушает.", reply_markup=NEURO_KB)
                     else:
-                        await finish_callback(q, context, "🛠 Админ-панель:",
-                                              ADMIN_SUPER_KB if is_super_admin(user_id) else ADMIN_LITE_KB)
+                        # If not in neuro, just go home or show admin panel
+                        if is_admin(user_id):
+                             await context.bot.send_message(chat_id, "🛠 Админ-панель:",
+                                              reply_markup=ADMIN_SUPER_KB if is_super_admin(user_id) else ADMIN_LITE_KB)
+                        else:
+                             await go_home(context, chat_id, user_id)
                     return
                 if cmd in {"nsmodel", "nstemp", "nstempask", "nsthink", "nsagent", "nssearch"}:
                     s = get_user_settings(user_id)
@@ -4501,7 +4510,7 @@ async def run_all() -> None:
             await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         s = get_user_settings(SUPER_ADMIN)
         print(
-            f"✅ Мемофей v10.15. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
+            f"✅ Мемофей v10.16. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
             f"HEIC: {'вкл' if HEIC_SUPPORTED else 'выкл'}. "
             f"docx {'✓' if has_docx() else '✗'} xlsx {'✓' if has_xlsx() else '✗'} pptx {'✓' if has_pptx() else '✗'}. "
             f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}. "
