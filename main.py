@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v10.13: fixed rename bug, model decides tools usage."""
+"""Memofey v10.14: removed rename detection bug, restored direct model access, kept txt fallback."""
 from __future__ import annotations
 
 import asyncio
@@ -203,7 +203,7 @@ SEARCH_SYSTEM_SUFFIX = (
 )
 
 RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.13"}
+HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.14"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
@@ -3894,7 +3894,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.clear()
         await track_user(update.effective_user.id)
         await update.effective_message.reply_text(
-            "👋 Привет! Я Memofey v10.13\n"
+            "👋 Привет! Я Memofey v10.14\n"
             "🎭 Шаблоны · 🖼 Выбрать шаблон · 📸 Загрузить\n"
             "🎨 Сгенерировать картинку · ✍️ Добавить фразу · 🧠 Нейросеть\n"
             "🤖 Нейрофей — чат с ИИ: текст, фото (вкл. HEIC), файлы с кодом\n"
@@ -4301,7 +4301,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 "📊 Презентация по тексту, без картинок: «сделай презентацию про вулканы на 8 слайдов».\n"
                 "📄 Документ из твоих фото: пришли снимки и напиши «сделай pdf из этих фото».\n"
                 "Также умею word, excel, html, txt, md, csv, zip.\n"
-                "Переименование: «переименуй в \"ДЗ Иванов Тимофей\"».\n"
                 "🧹 Очистить контекст — стереть историю и картинки только у себя.",
                 reply_markup=NEURO_KB,
             )
@@ -4737,7 +4736,7 @@ async def run_all() -> None:
             await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         s = get_user_settings(SUPER_ADMIN)
         print(
-            f"✅ Мемофей v10.13. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
+            f"✅ Мемофей v10.14. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
             f"HEIC: {'вкл' if HEIC_SUPPORTED else 'выкл'}. "
             f"docx {'✓' if has_docx() else '✗'} xlsx {'✓' if has_xlsx() else '✗'} pptx {'✓' if has_pptx() else '✗'}. "
             f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}. "
