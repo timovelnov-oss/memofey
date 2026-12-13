@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v10.14: Removed hardcoded rename logic, fixed presentation triggers."""
+"""Memofey v10.15: Fixed syntax error in fallback logic."""
 from __future__ import annotations
 import asyncio
 import base64
@@ -196,7 +196,7 @@ SEARCH_SYSTEM_SUFFIX = (
 )
 
 RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.14"}
+HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.15"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
@@ -2770,8 +2770,6 @@ def fallback_text_pages(reply: str, user_text: str, count: int) -> list[dict]:
             head = chunk[0][:70]
             body = "\n".join("- " + s[:200] for s in chunk)
             pages.append({"kind": "text", "title": head, "text": body})
-        if len(pages) >= count + 1:
-            break
     return pages[:count + 2]
 
 async def deliver_document(context, chat_id: int, name: str, data: bytes, pages: int, note: str = "") -> bool:
@@ -3685,7 +3683,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.clear()
         await track_user(update.effective_user.id)
         await update.effective_message.reply_text(
-            "👋 Привет! Я Memofey v10.14\n"
+            "👋 Привет! Я Memofey v10.15\n"
             "🎭 Шаблоны · 🖼 Выбрать шаблон · 📸 Загрузить\n"
             "🎨 Сгенерировать картинку · ✍️ Добавить фразу · 🧠 Нейросеть\n"
             "🤖 Нейрофей — чат с ИИ: текст, фото (вкл. HEIC), файлы с кодом\n"
@@ -4503,7 +4501,7 @@ async def run_all() -> None:
             await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         s = get_user_settings(SUPER_ADMIN)
         print(
-            f"✅ Мемофей v10.14. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
+            f"✅ Мемофей v10.15. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
             f"HEIC: {'вкл' if HEIC_SUPPORTED else 'выкл'}. "
             f"docx {'✓' if has_docx() else '✗'} xlsx {'✓' if has_xlsx() else '✗'} pptx {'✓' if has_pptx() else '✗'}. "
             f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}. "
