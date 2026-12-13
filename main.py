@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v10.12: text-only presentations and documents without images."""
+"""Memofey v10.13: fixed rename bug, model decides tools usage."""
 from __future__ import annotations
 
 import asyncio
@@ -203,7 +203,7 @@ SEARCH_SYSTEM_SUFFIX = (
 )
 
 RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.12"}
+HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.13"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
@@ -1816,8 +1816,8 @@ async def go_home(context, chat_id: int, user_id: int) -> None:
 def _clean_ai_content(text: str) -> str:
     if not text:
         return ""
-    text = re.sub(r"(?is)<think>.*?</think>", "", text)
-    text = re.sub(r"(?is)<think>.*", "", text)
+    text = re.sub(r"(?is).*?", "", text)
+    text = re.sub(r"(?is).*", "", text)
     return text.replace("```", " ").strip()
 
 
@@ -2121,8 +2121,8 @@ def ctx_last_document(user_id: int) -> dict | None:
 def clean_response(text: str) -> str:
     if not text:
         return ""
-    text = re.sub(r"(?is)<think>.*?</think>", "", text)
-    text = re.sub(r"(?is)<think>.*$", "", text)
+    text = re.sub(r"(?is).*?", "", text)
+    text = re.sub(r"(?is).*$", "", text)
     text = re.sub(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1)/(\2)", text)
     text = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"sqrt(\1)", text)
     text = re.sub(r"\\text\s*\{([^{}]*)\}", r"\1", text)
@@ -2370,25 +2370,6 @@ def requested_slide_count(text: str) -> int:
     if m:
         return max(3, min(30, int(m.group(1))))
     return SLIDE_DEFAULT_COUNT
-
-
-_RENAME_RE = re.compile(
-    r"(?i)^\s*(переименуй|переименовать|назови|назвать|сохрани\s+как|название|имя\s+файла)\b"
-)
-_QUOTED_RE = re.compile(r"[\"'«“](.+?)[\"'»”]")
-
-
-def parse_rename_request(text: str) -> str | None:
-    t = (text or "").strip()
-    if not _RENAME_RE.search(t):
-        return None
-    m = _QUOTED_RE.search(t)
-    if m:
-        return m.group(1).strip()
-    cleaned = _RENAME_RE.sub("", t).strip()
-    cleaned = re.sub(r"(?i)^(его|её|ее|этот|эту|файл|документ|в|на)\s+", "", cleaned).strip()
-    cleaned = re.sub(r"(?i)^(его|её|ее|в|на)\s+", "", cleaned).strip()
-    return cleaned or None
 
 
 def prepare_image_payload(raw: bytes) -> dict | None:
@@ -3699,25 +3680,6 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
         texts = [(getattr(m, "text", None) or getattr(m, "caption", None) or "").strip() for m in batch]
         user_text = "\n".join(t for t in texts if t)[:NEURO_INPUT_LIMIT]
 
-        new_name = parse_rename_request(user_text)
-        if new_name:
-            doc = await asyncio.to_thread(ctx_last_document, user_id)
-            if not doc or not doc.get("data_b64"):
-                await message.reply_text("📄 Нет сохранённого документа для переименования. Сначала собери документ.",
-                                         reply_markup=NEURO_KB)
-                return
-            old_ext = os.path.splitext(doc["name"])[1].lower()
-            new_ext = os.path.splitext(new_name)[1].lower()
-            if new_ext not in DOC_FORMATS:
-                new_name = new_name + old_ext
-            new_name = sanitize_filename(new_name, old_ext)
-            data = base64.b64decode(doc["data_b64"])
-            ok = await deliver_document(context, chat_id, new_name, data, int(doc.get("pages") or 0))
-            if ok:
-                await asyncio.to_thread(ctx_set_last_document, user_id, new_name, data, int(doc.get("pages") or 0))
-                await asyncio.to_thread(ctx_append, user_id, "assistant", f"[Документ переименован: {new_name}]")
-            return
-
         code_file = await neuro_code_file(context, message)
         if code_file and code_file.get("error"):
             await message.reply_text(f"❌ {code_file['error']}", reply_markup=NEURO_KB)
@@ -3932,7 +3894,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.clear()
         await track_user(update.effective_user.id)
         await update.effective_message.reply_text(
-            "👋 Привет! Я Memofey v10.12\n"
+            "👋 Привет! Я Memofey v10.13\n"
             "🎭 Шаблоны · 🖼 Выбрать шаблон · 📸 Загрузить\n"
             "🎨 Сгенерировать картинку · ✍️ Добавить фразу · 🧠 Нейросеть\n"
             "🤖 Нейрофей — чат с ИИ: текст, фото (вкл. HEIC), файлы с кодом\n"
@@ -4775,7 +4737,7 @@ async def run_all() -> None:
             await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         s = get_user_settings(SUPER_ADMIN)
         print(
-            f"✅ Мемофей v10.12. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
+            f"✅ Мемофей v10.13. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
             f"HEIC: {'вкл' if HEIC_SUPPORTED else 'выкл'}. "
             f"docx {'✓' if has_docx() else '✗'} xlsx {'✓' if has_xlsx() else '✗'} pptx {'✓' if has_pptx() else '✗'}. "
             f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}. "
