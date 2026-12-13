@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Memofey v10.13: Agent Tool Use for Presentations."""
+"""Memofey v10.12: text-only presentations and documents without images."""
 from __future__ import annotations
+
 import asyncio
 import base64
 import csv as csv_mod
@@ -21,6 +22,7 @@ from collections import OrderedDict
 from functools import lru_cache
 from io import BytesIO
 from urllib.parse import quote
+
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -60,12 +62,14 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 APILSIN_API_KEY = os.getenv("APILSIN_API_KEY", "").strip()
 SUPER_ADMIN_ID = 5877375975
 
+
 def _parse_super_admin() -> int:
     raw = os.getenv("SUPER_ADMIN_ID") or os.getenv("ADMIN_ID") or str(SUPER_ADMIN_ID)
     try:
         return int(str(raw).strip())
     except ValueError:
         return SUPER_ADMIN_ID
+
 
 SUPER_ADMIN = _parse_super_admin()
 
@@ -84,7 +88,6 @@ DEFAULT_PRICES_RUB = {
     "deepseek-v4.1-flash-1017": (1.49, 5.80),
     f"groq:{QWEN_MODEL}": (0.0, 0.0),
 }
-
 try:
     _price_override = json.loads(os.getenv("NEURO_PRICES_JSON", "") or "{}")
     if isinstance(_price_override, dict):
@@ -126,7 +129,6 @@ PDF_JPEG_QUALITY = int(os.getenv("PDF_JPEG_QUALITY", "88"))
 STORE_JPEG_QUALITY = int(os.getenv("STORE_JPEG_QUALITY", "90"))
 PPTX_JPEG_QUALITY = int(os.getenv("PPTX_JPEG_QUALITY", "95"))
 DOC_TEXT_FONT_SIZE = int(os.getenv("DOC_TEXT_FONT_SIZE", "30"))
-
 TELEGRAM_FILE_LIMIT = 49 * 1024 * 1024
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
 LAST_DOC_KEEP_BYTES = int(os.getenv("LAST_DOC_KEEP_BYTES", str(12 * 1024 * 1024)))
@@ -153,7 +155,6 @@ JPEG_QUALITY = 88
 PREVIEW_QUALITY = 72
 PREVIEW_SIZE = 512
 MAX_MEME_SIZE = 1600
-
 BROADCAST_CONCURRENCY = 8
 BROADCAST_CHUNK_SIZE = 30
 BROADCAST_MAX_LEN = 3500
@@ -167,13 +168,11 @@ SUPABASE_AUTO_UPLOAD = os.getenv("SUPABASE_AUTO_UPLOAD", "1").strip() not in ("0
 SUPABASE_RESTORE = os.getenv("SUPABASE_RESTORE", "1").strip() not in ("0", "false", "no")
 SUPABASE_PUBLIC = os.getenv("SUPABASE_PUBLIC", "1").strip() not in ("0", "false", "no")
 SUPABASE_MAX_BYTES = int(os.getenv("SUPABASE_MAX_BYTES", str(45 * 1024 * 1024)))
-
 STATE_SYNC = os.getenv("STATE_SYNC", "1").strip() not in ("0", "false", "no")
 CONTEXT_SYNC = os.getenv("CONTEXT_SYNC", "1").strip() not in ("0", "false", "no")
 STATE_PREFIX = "state"
 CONTEXT_PREFIX = "contexts"
 SB_SEM = asyncio.Semaphore(3)
-
 PHRASES_SYNC = os.getenv("PHRASES_SYNC", "1").strip() not in ("0", "false", "no")
 PHRASES_OBJECT = "phrases/custom_phrases.json"
 ADMINS_OBJECT = "config/admins.json"
@@ -185,7 +184,6 @@ SEARCH_DEPTH = os.getenv("SEARCH_DEPTH", "basic").strip() or "basic"
 SEARCH_TIMEOUT = int(os.getenv("SEARCH_TIMEOUT", "30"))
 SEARCH_MAX_ROUNDS = int(os.getenv("SEARCH_MAX_ROUNDS", "3"))
 SEARCH_SNIPPET_LEN = 700
-
 SEARCH_TOOL = {
     "type": "function",
     "function": {
@@ -198,73 +196,16 @@ SEARCH_TOOL = {
         },
     },
 }
-
-PRESENTATION_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "create_presentation",
-        "description": (
-            "Создает презентацию (PPTX) или документ. Используй этот инструмент, когда пользователь просит "
-            "сделать презентацию, доклад, слайды или отчет. Инструмент принимает структурированные данные."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "Заголовок презентации или документа."
-                },
-                "slides": {
-                    "type": "array",
-                    "description": "Список слайдов. Каждый слайд — объект с заголовком и пунктами.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "heading": {"type": "string", "description": "Заголовок слайда"},
-                            "bullets": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": "Текст пунктов слайда (маркированный список)"
-                            }
-                        },
-                        "required": ["heading", "bullets"]
-                    }
-                },
-                "format": {
-                    "type": "string",
-                    "enum": [".pptx", ".pdf", ".docx"],
-                    "description": "Формат файла. По умолчанию .pptx"
-                }
-            },
-            "required": ["title", "slides"]
-        },
-    },
-}
-
 SEARCH_SYSTEM_SUFFIX = (
     "\nУ тебя есть инструмент web_search для поиска в интернете. "
     "Используй его для свежих новостей, событий, цен, версий и фактов, в которых не уверен. "
     "Отвечай на основе найденного и в конце укажи 1-3 источника (название и URL)."
 )
 
-AGENT_SYSTEM_PROMPT = (
-    "Ты — Нейрофей в режиме агента. Отвечай на русском языке.\n"
-    "Если нужен файл с кодом, страницей или скриптом — верни его строго так:\n"
-    "===FILE: имя_файла.расширение===\nполное содержимое\n===END===\n"
-    "Содержимое полное и рабочее, без заглушек. Вне блоков — 1-3 предложения пояснения без markdown.\n"
-    "Присланный файл дан блоком [ФАЙЛ имя] ... [КОНЕЦ ФАЙЛА имя]. Если просят исправить — верни ПОЛНЫЙ файл.\n\n"
-    "ДОКУМЕНТЫ И ПРЕЗЕНТАЦИИ:\n"
-    "У тебя есть инструмент create_presentation. ОБЯЗАТЕЛЬНО используй его, когда пользователь просит "
-    "презентацию, слайды, доклад или документ. Не пиши структуру текстом в чат, а вызывай инструмент.\n"
-    "Если пользователь прислал изображения и просит документ из них, используй формат ===DOC: name.pdf | all===.\n"
-    "Изображения контекста перечислены строкой [ИЗОБРАЖЕНИЯ В КОНТЕКСТЕ: ...].\n"
-)
-
 RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
-HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.13"}
+HTTP_HEADERS = {"User-Agent": "MemofeyBot/10.12"}
 SESSION = requests.Session()
 SESSION.headers.update(HTTP_HEADERS)
-
 AI_SEM = asyncio.Semaphore(AI_CONCURRENCY)
 GEN_SEM = asyncio.Semaphore(1)
 
@@ -300,8 +241,8 @@ def save_json(path: str, data) -> bool:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
+                f.flush()
+                os.fsync(f.fileno())
             for attempt in range(3):
                 try:
                     os.replace(tmp, path)
@@ -366,8 +307,8 @@ def update_user_settings(user_id: int, **kw) -> dict:
         _USER_SETTINGS[uid].update(kw)
         save_json(USER_SETTINGS_FILE, _USER_SETTINGS)
         result = dict(_USER_SETTINGS[uid])
-        sb_state_upload("user_settings.json", _USER_SETTINGS)
-        return result
+    sb_state_upload("user_settings.json", _USER_SETTINGS)
+    return result
 
 
 _ADMINS_LIST = load_json(ADMINS_FILE, [])
@@ -398,8 +339,8 @@ def add_admin_sync(user_id: int) -> bool:
             return False
         ADMIN_IDS.add(user_id)
         save_json(ADMINS_FILE, admins_snapshot())
-        sb_upload_admins_sync()
-        return True
+    sb_upload_admins_sync()
+    return True
 
 
 def remove_admin_sync(user_id: int) -> bool:
@@ -410,8 +351,8 @@ def remove_admin_sync(user_id: int) -> bool:
             return False
         ADMIN_IDS.discard(user_id)
         save_json(ADMINS_FILE, admins_snapshot())
-        sb_upload_admins_sync()
-        return True
+    sb_upload_admins_sync()
+    return True
 
 
 def sb_upload_admins_sync() -> None:
@@ -419,7 +360,7 @@ def sb_upload_admins_sync() -> None:
         return
     with ADMIN_LOCK:
         data = json.dumps(admins_snapshot(), ensure_ascii=False).encode("utf-8")
-        sb_upload_sync(ADMINS_OBJECT, data, "application/json")
+    sb_upload_sync(ADMINS_OBJECT, data, "application/json")
 
 
 def restore_admins_from_supabase() -> bool:
@@ -491,9 +432,9 @@ def record_usage(provider: str, model: str, tin: int, tout: int, treas: int,
             if estimated:
                 u["est"] += 1
             save_json(USER_USAGE_FILE, _USER_USAGE)
-            sb_state_upload("usage_stats.json", _USAGE)
-            if user_id:
-                sb_state_upload("usage_by_user.json", _USER_USAGE)
+    sb_state_upload("usage_stats.json", _USAGE)
+    if user_id:
+        sb_state_upload("usage_by_user.json", _USER_USAGE)
 
 
 def usage_snapshot() -> dict:
@@ -517,8 +458,8 @@ def usage_reset() -> None:
         _USER_USAGE.clear()
         save_json(USAGE_FILE, _USAGE)
         save_json(USER_USAGE_FILE, _USER_USAGE)
-        sb_state_upload("usage_stats.json", _USAGE)
-        sb_state_upload("usage_by_user.json", _USER_USAGE)
+    sb_state_upload("usage_stats.json", _USAGE)
+    sb_state_upload("usage_by_user.json", _USER_USAGE)
 
 
 def estimate_tokens(text: str) -> int:
@@ -964,13 +905,13 @@ def restore_state_from_supabase() -> list[str]:
             with USAGE_LOCK:
                 _USAGE.clear()
                 _USAGE.update(data)
-                save_json(USAGE_FILE, _USAGE)
+            save_json(USAGE_FILE, _USAGE)
             restored.append(name)
         elif kind == "user_usage" and isinstance(data, dict):
             with USAGE_LOCK:
                 _USER_USAGE.clear()
                 _USER_USAGE.update(data)
-                save_json(USER_USAGE_FILE, _USER_USAGE)
+            save_json(USER_USAGE_FILE, _USER_USAGE)
             restored.append(name)
         elif kind == "users" and isinstance(data, list):
             ids = {int(x) for x in data if str(x).lstrip("-").isdigit()}
@@ -1006,6 +947,7 @@ BASE_BOTTOM = [
     "НО ДОКУ НИКТО НЕ ЧИТАЕТ", "И ПРОД ЛЁГ", "НО КЛИЕНТ ХОЧЕТ ВЧЕРА",
     "А КОФЕМАШИНА СЛОМАЛАСЬ", "НО ВСТРЕЧА МОГЛА БЫТЬ ПИСЬМОМ",
 ]
+
 _CUSTOM = load_json(PHRASES_FILE, {k: [] for k in _PHRASE_KEYS})
 for _key in _PHRASE_KEYS:
     _value = _CUSTOM.get(_key, [])
@@ -1029,11 +971,12 @@ def _active_phrases(kind: str) -> list[str]:
         cached = _PHRASE_CACHE.get(kind)
         if cached is not None:
             return cached
-        base = BASE_TOP if kind == "top" else BASE_BOTTOM
-        removed = set(_CUSTOM.get(f"{kind}_removed", []))
-        result = [p for p in base if p not in removed] + list(_CUSTOM.get(kind, []))
+    base = BASE_TOP if kind == "top" else BASE_BOTTOM
+    removed = set(_CUSTOM.get(f"{kind}_removed", []))
+    result = [p for p in base if p not in removed] + list(_CUSTOM.get(kind, []))
+    with _PHRASE_CACHE_LOCK:
         _PHRASE_CACHE[kind] = result
-        return result
+    return result
 
 
 def get_phrases(kind: str) -> list[str]:
@@ -1046,7 +989,7 @@ def sb_upload_phrases_sync() -> None:
         return
     with PHRASE_LOCK:
         data = json.dumps(_CUSTOM, ensure_ascii=False).encode("utf-8")
-        sb_upload_sync(PHRASES_OBJECT, data, "application/json")
+    sb_upload_sync(PHRASES_OBJECT, data, "application/json")
 
 
 def restore_phrases_from_supabase() -> bool:
@@ -1068,7 +1011,7 @@ def restore_phrases_from_supabase() -> bool:
             value = data.get(key, [])
             _CUSTOM[key] = [p for p in value if isinstance(p, str)] if isinstance(value, list) else []
         save_json(PHRASES_FILE, _CUSTOM)
-        _invalidate_phrase_cache()
+    _invalidate_phrase_cache()
     return True
 
 
@@ -1087,8 +1030,8 @@ def add_phrase_sync(kind: str, raw: str) -> tuple[bool, str]:
         else:
             _CUSTOM.setdefault(kind, []).append(phrase)
         save_json(PHRASES_FILE, _CUSTOM)
-        sb_upload_phrases_sync()
-        _invalidate_phrase_cache()
+    sb_upload_phrases_sync()
+    _invalidate_phrase_cache()
     return True, phrase
 
 
@@ -1104,8 +1047,8 @@ def delete_phrase_sync(kind: str, phrase: str) -> bool:
             if phrase not in removed:
                 removed.append(phrase)
         save_json(PHRASES_FILE, _CUSTOM)
-        sb_upload_phrases_sync()
-        _invalidate_phrase_cache()
+    sb_upload_phrases_sync()
+    _invalidate_phrase_cache()
     return True
 
 
@@ -1124,8 +1067,8 @@ def add_user_sync(chat_id: int) -> bool:
             return False
         USERS.add(chat_id)
         save_json(USERS_FILE, sorted(USERS))
-        sb_state_upload("users.json", users_snapshot())
-        return True
+    sb_state_upload("users.json", users_snapshot())
+    return True
 
 
 def remove_users_sync(ids: set[int]) -> None:
@@ -1134,7 +1077,7 @@ def remove_users_sync(ids: set[int]) -> None:
     with USER_LOCK:
         USERS.difference_update(ids)
         save_json(USERS_FILE, sorted(USERS))
-        sb_state_upload("users.json", users_snapshot())
+    sb_state_upload("users.json", users_snapshot())
 
 
 async def track_user(user_id: int) -> None:
@@ -1481,45 +1424,45 @@ def create_meme_image(path: str, top: str, bottom: str) -> BytesIO | None:
             img = ImageOps.exif_transpose(src)
             img.load()
             img = normalize_image_mode(img).copy()
-            if max(img.size) > MAX_MEME_SIZE:
-                img.thumbnail((MAX_MEME_SIZE, MAX_MEME_SIZE), RESAMPLE)
-            width, height = img.size
-            draw = ImageDraw.Draw(img)
-            margin = max(16, width // 20)
-            max_text_width = max(32, width - 2 * margin)
-            pad = max(10, height // 40)
-            font_size = max(18, min(88, width // 16))
-            top_lines: list[str] = []
-            bottom_lines: list[str] = []
-            while font_size >= 12:
-                font = get_font(font_size)
-                line_h = int(font_size * 1.22)
-                top_lines = wrap_text(draw, top, font, max_text_width) if top else []
-                bottom_lines = wrap_text(draw, bottom, font, max_text_width) if bottom else []
-                used = (len(top_lines) + len(bottom_lines)) * line_h + 2 * pad
-                if used <= height * 0.70 or font_size == 12:
-                    break
-                font_size -= 2
+        if max(img.size) > MAX_MEME_SIZE:
+            img.thumbnail((MAX_MEME_SIZE, MAX_MEME_SIZE), RESAMPLE)
+        width, height = img.size
+        draw = ImageDraw.Draw(img)
+        margin = max(16, width // 20)
+        max_text_width = max(32, width - 2 * margin)
+        pad = max(10, height // 40)
+        font_size = max(18, min(88, width // 16))
+        top_lines: list[str] = []
+        bottom_lines: list[str] = []
+        while font_size >= 12:
             font = get_font(font_size)
             line_h = int(font_size * 1.22)
-            stroke = max(2, font_size // 12)
+            top_lines = wrap_text(draw, top, font, max_text_width) if top else []
+            bottom_lines = wrap_text(draw, bottom, font, max_text_width) if bottom else []
+            used = (len(top_lines) + len(bottom_lines)) * line_h + 2 * pad
+            if used <= height * 0.70 or font_size == 12:
+                break
+            font_size -= 2
+        font = get_font(font_size)
+        line_h = int(font_size * 1.22)
+        stroke = max(2, font_size // 12)
 
-            def paint(lines: list[str], start_y: int) -> None:
-                y = start_y
-                for line in lines:
-                    w = text_width(draw, line, font)
-                    draw_text_safe(draw, (max(0, int((width - w) // 2)), y), line, font, stroke)
-                    y += line_h
+        def paint(lines: list[str], start_y: int) -> None:
+            y = start_y
+            for line in lines:
+                w = text_width(draw, line, font)
+                draw_text_safe(draw, (max(0, int((width - w) // 2)), y), line, font, stroke)
+                y += line_h
 
-            if top_lines:
-                paint(top_lines, pad)
-            if bottom_lines:
-                paint(bottom_lines, max(pad, height - pad - len(bottom_lines) * line_h))
-            buf = BytesIO()
-            img.save(buf, "JPEG", quality=JPEG_QUALITY, optimize=True, progressive=True)
-            buf.seek(0)
-            buf.name = "meme.jpg"
-            return buf
+        if top_lines:
+            paint(top_lines, pad)
+        if bottom_lines:
+            paint(bottom_lines, max(pad, height - pad - len(bottom_lines) * line_h))
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=JPEG_QUALITY, optimize=True, progressive=True)
+        buf.seek(0)
+        buf.name = "meme.jpg"
+        return buf
     except Exception:
         return None
 
@@ -1982,6 +1925,45 @@ NEURO_SYSTEM_PROMPT = (
     "Изображения приложены к сообщению, их список дан строкой [ИЗОБРАЖЕНИЯ В КОНТЕКСТЕ: ...]."
 )
 
+AGENT_SYSTEM_PROMPT = (
+    "Ты — Нейрофей в режиме агента. Отвечай на русском языке.\n"
+    "Если нужен файл с кодом, страницей или скриптом — верни его строго так:\n"
+    "===FILE: имя_файла.расширение===\nполное содержимое\n===END===\n"
+    "Содержимое полное и рабочее, без заглушек. Вне блоков — 1-3 предложения пояснения без markdown.\n"
+    "Присланный файл дан блоком [ФАЙЛ имя] ... [КОНЕЦ ФАЙЛА имя]. Если просят исправить — верни ПОЛНЫЙ файл.\n"
+    "\n"
+    "ДОКУМЕНТЫ И ПРЕЗЕНТАЦИИ:\n"
+    "Ты умеешь собирать документы двух видов: из изображений пользователя и чисто текстовые.\n"
+    "Изображения контекста, если они есть, перечислены строкой [ИЗОБРАЖЕНИЯ В КОНТЕКСТЕ: 1) имя, ...].\n"
+    "Форматы: .pdf, .docx, .xlsx, .pptx, .html, .txt, .md, .csv, .zip.\n"
+    "\n"
+    "ВАРИАНТ 1 — документ из картинок пользователя. Верни блок:\n"
+    "===DOC: имя_файла.pdf | all===\n===END===\n"
+    "Вместо all можно номера и диапазоны (1,3,2 или 1-4).\n"
+    "\n"
+    "ВАРИАНТ 2 — ТЕКСТОВАЯ презентация или документ, картинок нет вообще. "
+    "Так делай, когда просят презентацию, доклад, реферат, отчёт, лекцию на какую-то тему. "
+    "Верни блок DOC и внутри него секции TEXTPAGE — каждая секция это отдельный слайд или страница:\n"
+    "===DOC: имя_файла.pptx===\n"
+    "===TEXTPAGE: Заголовок первого слайда===\n"
+    "- первый пункт\n"
+    "- второй пункт\n"
+    "- третий пункт\n"
+    "===END===\n"
+    "===TEXTPAGE: Заголовок второго слайда===\n"
+    "- пункт\n"
+    "- пункт\n"
+    "===END===\n"
+    "===END===\n"
+    "Правила текстовой презентации: первый слайд титульный (тема и подзаголовок), "
+    "далее содержательные слайды, последний — выводы. "
+    "На слайде 3-6 коротких пунктов, каждый до 90 символов, начинай пункты с дефиса. "
+    "Подпункты начинай с двух пробелов и дефиса. Не пиши на слайде длинные абзацы. "
+    "Количество слайдов бери из запроса пользователя, по умолчанию 8. "
+    "Никаких ссылок на картинки и никаких плейсхолдеров вроде [изображение].\n"
+    "Если просят просто рассказать текстом в чате — отвечай обычным текстом без блоков."
+)
+
 _CONTEXT_CACHE: "OrderedDict[int, dict]" = OrderedDict()
 _CONTEXT_CACHE_CAP = int(os.getenv("CONTEXT_CACHE_CAP", "30"))
 
@@ -2095,8 +2077,8 @@ def ctx_append(user_id: int, role: str, content: str, images: list[dict] | None 
         ctx["history"].append(entry)
         if len(ctx["history"]) > MAX_HISTORY_MESSAGES:
             ctx["history"][:] = ctx["history"][-MAX_HISTORY_MESSAGES:]
-        _ctx_save_disk(user_id, ctx)
-        _ctx_upload_remote(user_id, ctx)
+    _ctx_save_disk(user_id, ctx)
+    _ctx_upload_remote(user_id, ctx)
 
 
 def ctx_images(user_id: int) -> list[dict]:
@@ -2112,9 +2094,9 @@ def ctx_images(user_id: int) -> list[dict]:
 def ctx_clear(user_id: int) -> None:
     with CONTEXT_LOCK:
         _CONTEXT_CACHE[user_id] = {"history": [], "last_document": None}
-        remove_file(_ctx_path(user_id))
-        if SUPABASE_ENABLED and CONTEXT_SYNC:
-            sb_delete_sync(_ctx_object(user_id))
+    remove_file(_ctx_path(user_id))
+    if SUPABASE_ENABLED and CONTEXT_SYNC:
+        sb_delete_sync(_ctx_object(user_id))
 
 
 def ctx_set_last_document(user_id: int, name: str, data: bytes, pages: int) -> None:
@@ -2125,8 +2107,8 @@ def ctx_set_last_document(user_id: int, name: str, data: bytes, pages: int) -> N
             "pages": pages,
             "data_b64": base64.b64encode(data).decode("ascii") if len(data) <= LAST_DOC_KEEP_BYTES else None,
         }
-        _ctx_save_disk(user_id, ctx)
-        _ctx_upload_remote(user_id, ctx)
+    _ctx_save_disk(user_id, ctx)
+    _ctx_upload_remote(user_id, ctx)
 
 
 def ctx_last_document(user_id: int) -> dict | None:
@@ -2150,7 +2132,7 @@ def clean_response(text: str) -> str:
     text = re.sub(r"\*\*(.*?)\*\*", r"\1", text, flags=re.DOTALL).replace("**", "")
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)
-    text = re.sub(r"\n{3,}", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
 
@@ -2198,7 +2180,7 @@ def extract_agent_files(text: str) -> tuple[str, list[tuple[str, str]]]:
         return ""
 
     plain = _FILE_BLOCK_RE.sub(repl, text or "")
-    return re.sub(r"\n{3,}", "\n", plain).strip(), files
+    return re.sub(r"\n{3,}", "\n\n", plain).strip(), files
 
 
 def parse_page_spec(spec: str, total: int) -> list[int]:
@@ -2268,6 +2250,7 @@ def extract_doc_requests(text: str, total_images: int) -> tuple[str, list[dict]]
         return ""
 
     plain = _DOC_BLOCK_RE.sub(repl, source)
+
     if not out:
         loose = list(_TEXTPAGE_RE.finditer(source))
         if loose:
@@ -2283,7 +2266,8 @@ def extract_doc_requests(text: str, total_images: int) -> tuple[str, list[dict]]
             base = os.path.splitext(base)[0] or "presentation"
             out.append({"name": base + ".pptx", "pages": pages})
             plain = _TEXTPAGE_RE.sub("", source)
-    return re.sub(r"\n{3,}", "\n", plain).strip(), out
+
+    return re.sub(r"\n{3,}", "\n\n", plain).strip(), out
 
 
 DOC_FORMATS = {
@@ -2291,7 +2275,6 @@ DOC_FORMATS = {
     ".html": "HTML", ".htm": "HTML", ".txt": "TXT", ".md": "Markdown",
     ".csv": "CSV", ".json": "JSON", ".zip": "ZIP",
 }
-
 _DOC_LIB_CACHE: dict[str, bool] = {}
 
 
@@ -2346,7 +2329,6 @@ _FORMAT_PATTERNS = [
     (".md", r"(?i)\b(md|markdown|маркдаун)\b"),
     (".txt", r"(?i)\b(txt|текстов\w+\s+файл\w*|текстов\w+\s+документ\w*)\b"),
 ]
-
 _DOC_ACTION_RE = re.compile(
     r"(?i)(сделай|сделать|создай|создать|собери|собрать|склей|склеить|объедини|объединить|"
     r"преврати|конвертируй|сохрани|оформи|сверстай|экспорт\w*|нужен|нужна|нужно|хочу|давай|"
@@ -2415,19 +2397,19 @@ def prepare_image_payload(raw: bytes) -> dict | None:
             img = ImageOps.exif_transpose(src)
             img.load()
             original = normalize_image_mode(img)
-            store = original.copy()
-            if CTX_STORE_SIDE > 0 and max(store.size) > CTX_STORE_SIDE:
-                store.thumbnail((CTX_STORE_SIDE, CTX_STORE_SIDE), RESAMPLE)
-            view = store.copy()
-            if max(view.size) > NEURO_VISION_SIDE:
-                view.thumbnail((NEURO_VISION_SIDE, NEURO_VISION_SIDE), RESAMPLE)
-            vbuf = BytesIO()
-            view.save(vbuf, "JPEG", quality=85, optimize=True)
-            return {
-                "store": store,
-                "b64": base64.b64encode(vbuf.getvalue()).decode("utf-8"),
-                "size": store.size,
-            }
+        store = original.copy()
+        if CTX_STORE_SIDE > 0 and max(store.size) > CTX_STORE_SIDE:
+            store.thumbnail((CTX_STORE_SIDE, CTX_STORE_SIDE), RESAMPLE)
+        view = store.copy()
+        if max(view.size) > NEURO_VISION_SIDE:
+            view.thumbnail((NEURO_VISION_SIDE, NEURO_VISION_SIDE), RESAMPLE)
+        vbuf = BytesIO()
+        view.save(vbuf, "JPEG", quality=85, optimize=True)
+        return {
+            "store": store,
+            "b64": base64.b64encode(vbuf.getvalue()).decode("utf-8"),
+            "size": store.size,
+        }
     except Exception:
         return None
 
@@ -2534,6 +2516,7 @@ def build_pdf(pages: list[dict], images: list[dict]) -> bytes:
 def build_docx(pages: list[dict], images: list[dict]) -> bytes:
     from docx import Document
     from docx.shared import Inches
+
     document = Document()
     added = 0
     for page in pages:
@@ -2578,6 +2561,7 @@ def build_docx(pages: list[dict], images: list[dict]) -> bytes:
 def build_xlsx(pages: list[dict], images: list[dict]) -> bytes:
     from openpyxl import Workbook
     from openpyxl.drawing.image import Image as XLImage
+
     wb = Workbook()
     ws = wb.active
     ws.title = "Document"
@@ -2628,6 +2612,7 @@ def build_xlsx(pages: list[dict], images: list[dict]) -> bytes:
 
 def _hex_rgb(value: str, fallback: tuple[int, int, int]):
     from pptx.dml.color import RGBColor
+
     try:
         clean = value.strip().lstrip("#")
         if len(clean) == 6:
@@ -2656,9 +2641,11 @@ def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
     from pptx import Presentation
     from pptx.util import Inches, Pt
     from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+
     accent = _hex_rgb(SLIDE_ACCENT, (31, 78, 121))
     bg = _hex_rgb(SLIDE_BG, (255, 255, 255))
     body_color = _hex_rgb(SLIDE_TEXT, (34, 34, 34))
+
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
@@ -2666,6 +2653,7 @@ def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
     sw, sh = prs.slide_width, prs.slide_height
     added = 0
     total = len(pages)
+
     for index, page in enumerate(pages, start=1):
         slide = prs.slides.add_slide(blank)
         try:
@@ -2673,10 +2661,12 @@ def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
             slide.background.fill.fore_color.rgb = bg
         except Exception:
             pass
+
         if page["kind"] == "text":
             title = (page.get("title") or "").strip()
             bullets = split_bullet_lines(page.get("text") or "")
             is_title_slide = index == 1 and len(bullets) <= 3
+
             bar = slide.shapes.add_textbox(Inches(0.0), Inches(0.0), sw, Inches(1.35))
             try:
                 bar.fill.solid()
@@ -2696,6 +2686,7 @@ def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
             p.font.bold = True
             p.font.color.rgb = _hex_rgb("FFFFFF", (255, 255, 255))
             p.font.name = "Calibri"
+
             if bullets:
                 body = slide.shapes.add_textbox(Inches(0.7), Inches(1.75),
                                                 sw - Inches(1.4), sh - Inches(2.5))
@@ -2725,29 +2716,33 @@ def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
                     para.font.size = Pt(20)
                     para.font.color.rgb = body_color
                     para.font.name = "Calibri"
-                if is_title_slide:
-                    try:
-                        body_shape = slide.shapes[-1]
-                        body_shape.top = Inches(2.6)
-                        for para in body_shape.text_frame.paragraphs:
-                            para.font.size = Pt(26)
-                    except Exception:
-                        pass
+
+            if is_title_slide:
+                try:
+                    body_shape = slide.shapes[-1]
+                    body_shape.top = Inches(2.6)
+                    for para in body_shape.text_frame.paragraphs:
+                        para.font.size = Pt(26)
+                except Exception:
+                    pass
+
             num = slide.shapes.add_textbox(sw - Inches(1.5), sh - Inches(0.75), Inches(1.1), Inches(0.45))
             ntf = num.text_frame
             ntf.text = f"{index} / {total}"
             ntf.paragraphs[0].alignment = PP_ALIGN.RIGHT
             ntf.paragraphs[0].font.size = Pt(12)
             ntf.paragraphs[0].font.color.rgb = accent
+
             if page.get("text"):
                 try:
                     slide.notes_slide.notes_text_frame.text = (
-                        (title + "\n" if title else "") + page["text"]
+                        (title + "\n\n" if title else "") + page["text"]
                     )
                 except Exception:
                     pass
             added += 1
             continue
+
         img = load_doc_image(images[page["index"]]["store"], PPTX_IMAGE_SIDE)
         if img is None:
             continue
@@ -2762,6 +2757,7 @@ def build_pptx(pages: list[dict], images: list[dict]) -> bytes:
         finally:
             stream.close()
             img.close()
+
     if not added:
         raise ValueError("нет пригодных слайдов")
     buf = BytesIO()
@@ -2843,7 +2839,7 @@ def build_plain(pages: list[dict], images: list[dict], ext: str) -> bytes:
         chunks.append(f"![{name}]({name})" if ext == ".md" else f"[Изображение {counter}: {name}]")
     if not chunks:
         raise ValueError("нет содержимого")
-    return "\n".join(chunks).encode("utf-8")
+    return "\n\n".join(chunks).encode("utf-8")
 
 
 def build_csv(pages: list[dict], images: list[dict]) -> bytes:
@@ -2900,7 +2896,7 @@ def build_zip(pages: list[dict], images: list[dict]) -> bytes:
                 stream.close()
             count += 1
         if text_parts:
-            zf.writestr("notes.txt", "\n".join(text_parts).encode("utf-8"))
+            zf.writestr("notes.txt", "\n\n".join(text_parts).encode("utf-8"))
             count += 1
     if not count:
         raise ValueError("нет содержимого")
@@ -2947,6 +2943,7 @@ def fallback_text_pages(reply: str, user_text: str, count: int) -> list[dict]:
     topic = re.sub(r"(?i)^(сделай|создай|собери|подготовь|напиши|составь)\s+", "", (user_text or "").strip())
     topic = re.sub(r"(?i)\b(презентац\w*|доклад\w*|слайд\w*|pptx|pdf|docx)\b", "", topic).strip(" ,.-")
     title = (topic or "Презентация")[:90].capitalize()
+
     blocks: list[tuple[str, list[str]]] = []
     current_title = ""
     current_lines: list[str] = []
@@ -2964,6 +2961,7 @@ def fallback_text_pages(reply: str, user_text: str, count: int) -> list[dict]:
         current_lines.append(line)
     if current_title or current_lines:
         blocks.append((current_title, current_lines))
+
     pages: list[dict] = [{"kind": "text", "title": title, "text": "- " + (topic or "Обзор темы")}]
     if len(blocks) >= 2:
         for head, lines in blocks[:count]:
@@ -3322,8 +3320,7 @@ def _tool_worker(cfg: dict, payload: dict, queue: asyncio.Queue, loop, stop: thr
 async def llm_chat_tools(cfg: dict, messages: list, temperature: float, max_tokens: int,
                          thinking: bool, user_id: int | None = None) -> dict:
     payload = _build_payload(cfg, messages, temperature, max_tokens, thinking, stream=False)
-    tools = [SEARCH_TOOL, PRESENTATION_TOOL]
-    payload["tools"] = tools
+    payload["tools"] = [SEARCH_TOOL]
     payload["tool_choice"] = "auto"
     loop = asyncio.get_running_loop()
     started = time.monotonic()
@@ -3403,7 +3400,6 @@ async def neuro_run(cfg: dict, settings: dict, messages: list, max_tokens: int,
     work = list(messages)
     if search_on:
         work[0] = {"role": "system", "content": work[0]["content"] + SEARCH_SYSTEM_SUFFIX}
-
     for round_no in range(SEARCH_MAX_ROUNDS + 1):
         use_tools = search_on and round_no < SEARCH_MAX_ROUNDS
         if use_tools:
@@ -3698,6 +3694,7 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
         settings = get_user_settings(user_id)
         cfg = provider_config(settings)
         agent_mode = bool(settings.get("agent"))
+
         batch = [message] + list(extra_messages or [])
         texts = [(getattr(m, "text", None) or getattr(m, "caption", None) or "").strip() for m in batch]
         user_text = "\n".join(t for t in texts if t)[:NEURO_INPUT_LIMIT]
@@ -3727,6 +3724,7 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
             return
 
         images = [] if code_file else await collect_message_images(context, batch)
+
         if not user_text and not images and not code_file:
             if getattr(message, "document", None):
                 await message.reply_text("📄 Этот формат я не читаю. Пришли код текстовым файлом, "
@@ -3735,16 +3733,28 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
                 await message.reply_text("✍️ Пришли текст, фото или файл с кодом.", reply_markup=NEURO_KB)
             return
 
-        # Removed automatic detection trigger for documents based on keywords
-        # Now relying entirely on Agent Tool Use via PRESENTATION_TOOL
-        requested_ext = None 
-        
+        requested_ext = detect_document_format(user_text) if agent_mode else None
+
         if images:
             names = ", ".join(f"{i + 1}) {im['name']}" for i, im in enumerate(images))
             await asyncio.to_thread(ctx_append, user_id, "user",
                                     f"[Прислано изображений: {len(images)} — {names}]", images)
+
         ctx_imgs = await asyncio.to_thread(ctx_images, user_id)
         image_based = bool(ctx_imgs) and (wants_images_from_user(user_text) or not user_text)
+
+        if requested_ext and image_based:
+            status = await message.reply_text(f"📄 Собираю {DOC_FORMATS.get(requested_ext, requested_ext)}…")
+            ok, info = await auto_build_document(context, chat_id, user_id, requested_ext, user_text, status)
+            await asyncio.to_thread(ctx_append, user_id, "user", user_text or "[запрос документа]")
+            await asyncio.to_thread(ctx_append, user_id, "assistant",
+                                    f"[Документ: {info}]" if ok else "[Сборка не удалась]")
+            if ok:
+                try:
+                    await status.edit_text(f"✅ Готово: {info}.\nКартинок в контексте: {len(ctx_imgs)}.")
+                except TelegramError:
+                    pass
+            return
 
         if images and not user_text:
             await message.reply_text(
@@ -3769,6 +3779,10 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
             names = ", ".join(f"{i + 1}) {im['name']} ({im['size'][0]}x{im['size'][1]})"
                               for i, im in enumerate(vision_images))
             display_text += f"\n[ИЗОБРАЖЕНИЯ В КОНТЕКСТЕ: {names}]"
+        if requested_ext:
+            display_text += f"\n[ЗАПРОШЕННЫЙ ФОРМАТ: {requested_ext}]"
+            if requested_ext == ".pptx" and not image_based:
+                display_text += f"\n[НУЖНА ТЕКСТОВАЯ ПРЕЗЕНТАЦИЯ, слайдов: {requested_slide_count(user_text)}]"
 
         snapshot = await asyncio.to_thread(ctx_history, user_id)
         if vision_images:
@@ -3784,28 +3798,24 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
             {"role": "user", "content": user_content}
         ]
         max_tokens = AGENT_MAX_TOKENS if agent_mode else NEURO_MAX_TOKENS
-
         status = await message.reply_text(
             "🤖 Нейрофей думает…" + (" 📦" if agent_mode else "")
             + (f" 📄 {code_file['name']}" if code_file else "")
             + (f" 🖼 {len(vision_images)}" if vision_images else "")
             + (" 🌐" if settings.get("search") and TAVILY_API_KEY and is_admin(user_id) else "")
         )
-
         async with AI_SEM:
             result = await neuro_run(cfg, settings, messages, max_tokens, agent_mode, status, user_id)
 
         raw_reply = result.get("content") or ""
         agent_files: list[tuple[str, str]] = []
         doc_reqs: list[dict] = []
-
         if agent_mode and raw_reply:
             raw_reply, doc_reqs = extract_doc_requests(raw_reply, len(ctx_imgs) if image_based else 0)
             raw_reply, agent_files = extract_agent_files(raw_reply)
-
         reply = filter_meta(clean_response(raw_reply))
-        doc_done: list[str] = []
 
+        doc_done: list[str] = []
         if doc_reqs:
             for req in doc_reqs[:4]:
                 try:
@@ -3816,6 +3826,26 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
                                                    req.get("pages") or [], ctx_imgs, status)
                 if ok:
                     doc_done.append(info)
+        elif requested_ext and not result.get("error"):
+            if image_based and ctx_imgs:
+                ok, info = await auto_build_document(context, chat_id, user_id, requested_ext, user_text, status)
+                if ok:
+                    doc_done.append(info)
+            else:
+                pages = fallback_text_pages(raw_reply or reply, user_text, requested_slide_count(user_text))
+                if pages:
+                    topic = re.sub(r"(?i)^(сделай|создай|собери|подготовь|напиши|составь)\s+", "", user_text)
+                    topic = re.sub(r"(?i)\b(презентац\w*|доклад\w*|слайд\w*|pptx|pdf|docx|html)\b", "", topic)
+                    base = sanitize_filename(topic.strip(" ,.-") or "presentation", requested_ext)
+                    base = os.path.splitext(base)[0] or "presentation"
+                    try:
+                        await status.edit_text(f"📄 Собираю {base}{requested_ext}…")
+                    except TelegramError:
+                        pass
+                    ok, info = await assemble_document(context, chat_id, user_id, base + requested_ext,
+                                                       pages, [], status)
+                    if ok:
+                        doc_done.append(info)
 
         if not reply and not agent_files and not doc_done:
             reason = result.get("error") or "модель не вернула ответ"
@@ -3844,7 +3874,6 @@ async def neuro_answer(context, chat_id: int, ud: dict, message, extra_messages:
             body = "📄 Готово: " + ", ".join(doc_done)
         elif not body and agent_files:
             body = "📦 Файлы готовы:"
-
         full = (body + "\n" + footer).strip()
         chunks = [full[i:i + 3900] for i in range(0, len(full), 3900)]
         delivered = False
@@ -3903,7 +3932,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.clear()
         await track_user(update.effective_user.id)
         await update.effective_message.reply_text(
-            "👋 Привет! Я Memofey v10.13\n"
+            "👋 Привет! Я Memofey v10.12\n"
             "🎭 Шаблоны · 🖼 Выбрать шаблон · 📸 Загрузить\n"
             "🎨 Сгенерировать картинку · ✍️ Добавить фразу · 🧠 Нейросеть\n"
             "🤖 Нейрофей — чат с ИИ: текст, фото (вкл. HEIC), файлы с кодом\n"
@@ -4154,229 +4183,229 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 else:
                     await neuro_answer(context, chat.id, ud, message)
                 return
-            if message.document and flow == "neuro":
-                await track_user(user.id)
-                await neuro_answer(context, chat.id, ud, message)
-                return
+        if message.document and flow == "neuro":
+            await track_user(user.id)
+            await neuro_answer(context, chat.id, ud, message)
+            return
         text = (message.text or "").strip()
         if not text:
             if flow == "wait_upload":
                 await message.reply_text("📸 Пришли именно фото.", reply_markup=UPLOAD_KB)
+            return
+        if not is_private and flow is None and text not in GROUP_ALLOWED_TEXTS:
+            return
+        await track_user(user.id)
+        if text in EXIT_BUTTONS:
+            ud.clear()
+            await message.reply_text("🏠 Главное меню:", reply_markup=main_kb(user.id))
+            return
+        if text == "🛠 Админка" and is_admin(user.id):
+            ud["flow"] = "admin"
+            await message.reply_text("🛠 Админ-панель:",
+                                     reply_markup=ADMIN_SUPER_KB if is_super_admin(user.id) else ADMIN_LITE_KB)
+            return
+        if text == "📸 Загрузить":
+            ud["flow"] = "wait_upload"
+            await message.reply_text("📸 Пришли фото (можно альбом) — они станут шаблонами.", reply_markup=UPLOAD_KB)
+            return
+        if flow == "wait_upload":
+            await message.reply_text("📸 Пришли именно фото.", reply_markup=UPLOAD_KB)
+            return
+        if flow == "support":
+            await forward_to_admin(context, message, user)
+            return
+        if flow == "neuro":
+            if text == "🧹 Очистить контекст":
+                await asyncio.to_thread(ctx_clear, user.id)
+                await message.reply_text("🧹 Контекст и картинки очищены (только у тебя).", reply_markup=NEURO_KB)
                 return
-            if not is_private and flow is None and text not in GROUP_ALLOWED_TEXTS:
-                return
-            await track_user(user.id)
-            if text in EXIT_BUTTONS:
-                ud.clear()
-                await message.reply_text("🏠 Главное меню:", reply_markup=main_kb(user.id))
-                return
-            if text == "🛠 Админка" and is_admin(user.id):
-                ud["flow"] = "admin"
-                await message.reply_text("🛠 Админ-панель:",
-                                         reply_markup=ADMIN_SUPER_KB if is_super_admin(user.id) else ADMIN_LITE_KB)
-                return
-            if text == "📸 Загрузить":
-                ud["flow"] = "wait_upload"
-                await message.reply_text("📸 Пришли фото (можно альбом) — они станут шаблонами.", reply_markup=UPLOAD_KB)
-                return
-            if flow == "wait_upload":
-                await message.reply_text("📸 Пришли именно фото.", reply_markup=UPLOAD_KB)
-                return
-            if flow == "support":
-                await forward_to_admin(context, message, user)
-                return
-            if flow == "neuro":
-                if text == "🧹 Очистить контекст":
-                    await asyncio.to_thread(ctx_clear, user.id)
-                    await message.reply_text("🧹 Контекст и картинки очищены (только у тебя).", reply_markup=NEURO_KB)
-                    return
-                if text == "⚙️ Настройки":
-                    txt, kb = neuro_settings_view(user.id)
-                    await message.reply_text(txt, reply_markup=kb)
-                    return
-                await neuro_answer(context, chat.id, ud, message)
-                return
-            if flow == "wait_temp":
-                try:
-                    value = float(text.replace(",", "."))
-                except ValueError:
-                    await message.reply_text("⚠️ Пришли число от 0 до 2, например 0.7.")
-                    return
-                update_user_settings(user.id, temperature=round(max(0.0, min(2.0, value)), 2))
-                ud["flow"] = "neuro" if ud.get("prev_flow") == "neuro" else "admin"
+            if text == "⚙️ Настройки":
                 txt, kb = neuro_settings_view(user.id)
                 await message.reply_text(txt, reply_markup=kb)
                 return
-            if flow == "wait_gen_prompt":
-                if len(text) > GEN_PROMPT_MAX_LEN:
-                    await message.reply_text(f"⚠️ Максимум {GEN_PROMPT_MAX_LEN} символов.", reply_markup=GEN_KB)
-                    return
-                if ud.get("gen_busy"):
-                    await message.reply_text("⏳ Подожди, предыдущая картинка ещё рисуется.", reply_markup=GEN_KB)
-                    return
-                ud["gen_busy"] = True
-                ud["last_gen_prompt"] = text
-                ud["flow"] = None
-                spawn_background(context, generate_picture(context, chat.id, ud, message, text, _busy_held=True))
+            await neuro_answer(context, chat.id, ud, message)
+            return
+        if flow == "wait_temp":
+            try:
+                value = float(text.replace(",", "."))
+            except ValueError:
+                await message.reply_text("⚠️ Пришли число от 0 до 2, например 0.7.")
                 return
-            if flow in {"wait_top", "wait_bottom"}:
-                if text in {"⬆️ Добавить верхнюю", "⬇️ Добавить нижнюю"}:
-                    await message.reply_text("Пришли текст фразы.", reply_markup=PHRASE_KB)
-                    return
-                kind = "top" if flow == "wait_top" else "bottom"
-                ok, phrase = await asyncio.to_thread(add_phrase_sync, kind, text)
-                await message.reply_text(f"✅ Добавлено: «{phrase}»" if ok else "⚠️ Такая фраза уже есть или пуста.",
-                                         reply_markup=PHRASE_KB)
-                ud["flow"] = "phrase_menu"
+            update_user_settings(user.id, temperature=round(max(0.0, min(2.0, value)), 2))
+            ud["flow"] = "neuro" if ud.get("prev_flow") == "neuro" else "admin"
+            txt, kb = neuro_settings_view(user.id)
+            await message.reply_text(txt, reply_markup=kb)
+            return
+        if flow == "wait_gen_prompt":
+            if len(text) > GEN_PROMPT_MAX_LEN:
+                await message.reply_text(f"⚠️ Максимум {GEN_PROMPT_MAX_LEN} символов.", reply_markup=GEN_KB)
                 return
-            if flow == "wait_broadcast":
-                if not is_admin(user.id):
-                    ud.clear()
-                    return
-                if len(text) > BROADCAST_MAX_LEN:
-                    await message.reply_text(f"⚠️ Максимум {BROADCAST_MAX_LEN} символов.")
-                    return
-                ud["pending"] = {"type": "broadcast", "text": text}
-                ud["flow"] = "admin"
-                await message.reply_text("📢 Подтверди рассылку:\n" + text[:1500], reply_markup=CONFIRM_KB)
+            if ud.get("gen_busy"):
+                await message.reply_text("⏳ Подожди, предыдущая картинка ещё рисуется.", reply_markup=GEN_KB)
                 return
-            if flow in {"wait_add_admin", "wait_rm_admin"}:
-                if not is_super_admin(user.id):
-                    ud.clear()
-                    return
-                try:
-                    uid = int(text.strip())
-                except ValueError:
-                    await message.reply_text("❌ Пришли числовой ID пользователя.")
-                    return
-                if uid == SUPER_ADMIN:
-                    await message.reply_text("⚠️ Это супер-админ, его нельзя менять.")
-                    ud["flow"] = "admin"
-                    return
-                if flow == "wait_add_admin":
-                    ok = add_admin_sync(uid)
-                    msg = f"✅ Пользователь {uid} назначен админом." if ok else f"⚠️ {uid} уже админ."
-                else:
-                    ok = remove_admin_sync(uid)
-                    msg = f"✅ Права сняты с {uid}." if ok else f"⚠️ {uid} не был админом."
-                await message.reply_text(msg, reply_markup=ADMIN_SUPER_KB)
-                ud["flow"] = "admin"
+            ud["gen_busy"] = True
+            ud["last_gen_prompt"] = text
+            ud["flow"] = None
+            spawn_background(context, generate_picture(context, chat.id, ud, message, text, _busy_held=True))
+            return
+        if flow in {"wait_top", "wait_bottom"}:
+            if text in {"⬆️ Добавить верхнюю", "⬇️ Добавить нижнюю"}:
+                await message.reply_text("Пришли текст фразы.", reply_markup=PHRASE_KB)
                 return
-            if flow == "wait_text":
-                top, bottom = parse_caption(text)
-                await send_meme(context, chat.id, top, bottom, ud.get("chosen_template"), message.message_id)
-                ud["flow"] = "caption"
-                return
-            if text == "🎲 Случайная надпись":
-                await random_meme(context, chat.id, ud.get("chosen_template"))
-                return
-            if text == "✍️ Своя надпись":
-                ud["flow"] = "wait_text"
-                await message.reply_text("✍️ Пришли надпись.\nФормат: ВЕРХ | НИЗ", reply_markup=CAPTION_KB)
-                return
-            if text == "🧠 Нейросеть":
-                await ai_generate(context, chat.id, ud, message)
-                return
-            if text == "🎭 Шаблоны":
-                ud["flow"] = "caption"
-                ud.pop("chosen_template", None)
-                await message.reply_text("🎲 Какую надпись поставить?\n" + CAPTION_HELP, reply_markup=CAPTION_KB)
-                return
-            if text == "🖼 Выбрать шаблон":
-                ud["flow"] = "pick"
-                await show_template_page(context, chat.id, "pick", 0)
-                return
-            if text == "🎨 Сгенерировать картинку":
-                ud["flow"] = "wait_gen_prompt"
-                await message.reply_text("🎨 Опиши, что нарисовать.\nКартинка сохранится только по кнопке.",
-                                         reply_markup=GEN_KB)
-                return
-            if text == "🤖 Нейрофей":
-                ud["flow"] = "neuro"
-                s = get_user_settings(user.id)
-                cfg = provider_config(s)
-                extras = []
-                if s["thinking"]:
-                    extras.append("мышление 🧠")
-                if s["agent"]:
-                    extras.append("агент 📦")
-                if s["search"] and TAVILY_API_KEY and is_admin(user.id):
-                    extras.append("поиск 🌐")
-                extras_str = (" · " + ", ".join(extras)) if extras else ""
-                imgs = await asyncio.to_thread(ctx_images, user.id)
-                await message.reply_text(
-                    f"🤖 Нейрофей на связи ({cfg['label']}{extras_str}).\n"
-                    f"Картинок в контексте: {len(imgs)}.\n"
-                    "📊 Презентация по тексту, без картинок: «сделай презентацию про вулканы на 8 слайдов».\n"
-                    "📄 Документ из твоих фото: пришли снимки и напиши «сделай pdf из этих фото».\n"
-                    "Также умею word, excel, html, txt, md, csv, zip.\n"
-                    "Переименование: «переименуй в \"ДЗ Иванов Тимофей\"».\n"
-                    "🧹 Очистить контекст — стереть историю и картинки только у себя.",
-                    reply_markup=NEURO_KB,
-                )
-                return
-            if text == "🆘 Техподдержка":
-                ud["flow"] = "support"
-                for admin_id in sorted(ADMIN_IDS):
-                    try:
-                        await context.bot.send_message(admin_id, f"🆘 {user.full_name} (id: {user.id}) открыл обращение.")
-                    except TelegramError:
-                        continue
-                await message.reply_text("🛠 Режим поддержки. Пиши вопрос — он уйдёт админу.", reply_markup=SUPPORT_KB)
-                return
-            if text == "✍️ Добавить фразу":
-                ud["flow"] = "phrase_menu"
-                await message.reply_text("✍️ Что добавляем?", reply_markup=PHRASE_KB)
-                return
-            if text == "⬆️ Добавить верхнюю":
-                ud["flow"] = "wait_top"
-                await message.reply_text("⬆️ Пришли ВЕРХНЮЮ фразу:", reply_markup=PHRASE_KB)
-                return
-            if text == "⬇️ Добавить нижнюю":
-                ud["flow"] = "wait_bottom"
-                await message.reply_text("⬇️ Пришли НИЖНЮЮ фразу:", reply_markup=PHRASE_KB)
-                return
+            kind = "top" if flow == "wait_top" else "bottom"
+            ok, phrase = await asyncio.to_thread(add_phrase_sync, kind, text)
+            await message.reply_text(f"✅ Добавлено: «{phrase}»" if ok else "⚠️ Такая фраза уже есть или пуста.",
+                                     reply_markup=PHRASE_KB)
+            ud["flow"] = "phrase_menu"
+            return
+        if flow == "wait_broadcast":
             if not is_admin(user.id):
-                if is_private:
-                    await message.reply_text("ℹ️ Используй кнопки меню или /start.", reply_markup=main_kb(user.id))
+                ud.clear()
                 return
-            if text == "🗑 Удалить шаблон" and is_super_admin(user.id):
-                ud["flow"] = "admin_delete"
-                await show_template_page(context, chat.id, "del", 0)
+            if len(text) > BROADCAST_MAX_LEN:
+                await message.reply_text(f"⚠️ Максимум {BROADCAST_MAX_LEN} символов.")
                 return
-            if text == "🗑 Очистить всё" and is_super_admin(user.id):
-                ud["pending"] = {"type": "clear"}
-                await message.reply_text("⚠️ Удалить ВСЕ шаблоны и превью?", reply_markup=CONFIRM_KB)
+            ud["pending"] = {"type": "broadcast", "text": text}
+            ud["flow"] = "admin"
+            await message.reply_text("📢 Подтверди рассылку:\n" + text[:1500], reply_markup=CONFIRM_KB)
+            return
+        if flow in {"wait_add_admin", "wait_rm_admin"}:
+            if not is_super_admin(user.id):
+                ud.clear()
                 return
-            if text == "🗑 Удалить фразу" and is_super_admin(user.id):
-                ud["flow"] = "phrase_admin"
-                await send_phrase_menu(context, chat.id)
+            try:
+                uid = int(text.strip())
+            except ValueError:
+                await message.reply_text("❌ Пришли числовой ID пользователя.")
                 return
-            if text == "📊 Статистика":
-                stats = build_stats_text(len(await asyncio.to_thread(list_templates)),
-                                         len(await asyncio.to_thread(users_snapshot)))
-                kb = InlineKeyboardMarkup([[InlineKeyboardButton("♻️ Сбросить счётчики токенов", callback_data="usagereset")]])
-                await message.reply_text(stats, reply_markup=kb)
+            if uid == SUPER_ADMIN:
+                await message.reply_text("⚠️ Это супер-админ, его нельзя менять.")
+                ud["flow"] = "admin"
                 return
-            if text == "👥 Статистика по юзерам" and is_super_admin(user.id):
-                txt, kb = await asyncio.to_thread(user_stats_list, 0)
-                await message.reply_text(txt, reply_markup=kb)
-                return
-            if text == "📢 Рассылка":
-                ud["flow"] = "wait_broadcast"
-                await message.reply_text(f"📢 Пришли текст рассылки (до {BROADCAST_MAX_LEN} символов).",
-                                         reply_markup=ADMIN_SUPER_KB if is_super_admin(user.id) else ADMIN_LITE_KB)
-                return
-            if text == "➕ Назначить админа" and is_super_admin(user.id):
-                ud["flow"] = "wait_add_admin"
-                await message.reply_text("➕ Пришли ID пользователя:", reply_markup=ADMIN_SUPER_KB)
-                return
-            if text == "➖ Снять админа" and is_super_admin(user.id):
-                ud["flow"] = "wait_rm_admin"
-                await message.reply_text("➖ Пришли ID пользователя:", reply_markup=ADMIN_SUPER_KB)
-                return
+            if flow == "wait_add_admin":
+                ok = add_admin_sync(uid)
+                msg = f"✅ Пользователь {uid} назначен админом." if ok else f"⚠️ {uid} уже админ."
+            else:
+                ok = remove_admin_sync(uid)
+                msg = f"✅ Права сняты с {uid}." if ok else f"⚠️ {uid} не был админом."
+            await message.reply_text(msg, reply_markup=ADMIN_SUPER_KB)
+            ud["flow"] = "admin"
+            return
+        if flow == "wait_text":
+            top, bottom = parse_caption(text)
+            await send_meme(context, chat.id, top, bottom, ud.get("chosen_template"), message.message_id)
+            ud["flow"] = "caption"
+            return
+        if text == "🎲 Случайная надпись":
+            await random_meme(context, chat.id, ud.get("chosen_template"))
+            return
+        if text == "✍️ Своя надпись":
+            ud["flow"] = "wait_text"
+            await message.reply_text("✍️ Пришли надпись.\nФормат: ВЕРХ | НИЗ", reply_markup=CAPTION_KB)
+            return
+        if text == "🧠 Нейросеть":
+            await ai_generate(context, chat.id, ud, message)
+            return
+        if text == "🎭 Шаблоны":
+            ud["flow"] = "caption"
+            ud.pop("chosen_template", None)
+            await message.reply_text("🎲 Какую надпись поставить?\n" + CAPTION_HELP, reply_markup=CAPTION_KB)
+            return
+        if text == "🖼 Выбрать шаблон":
+            ud["flow"] = "pick"
+            await show_template_page(context, chat.id, "pick", 0)
+            return
+        if text == "🎨 Сгенерировать картинку":
+            ud["flow"] = "wait_gen_prompt"
+            await message.reply_text("🎨 Опиши, что нарисовать.\nКартинка сохранится только по кнопке.",
+                                     reply_markup=GEN_KB)
+            return
+        if text == "🤖 Нейрофей":
+            ud["flow"] = "neuro"
+            s = get_user_settings(user.id)
+            cfg = provider_config(s)
+            extras = []
+            if s["thinking"]:
+                extras.append("мышление 🧠")
+            if s["agent"]:
+                extras.append("агент 📦")
+            if s["search"] and TAVILY_API_KEY and is_admin(user.id):
+                extras.append("поиск 🌐")
+            extras_str = (" · " + ", ".join(extras)) if extras else ""
+            imgs = await asyncio.to_thread(ctx_images, user.id)
+            await message.reply_text(
+                f"🤖 Нейрофей на связи ({cfg['label']}{extras_str}).\n"
+                f"Картинок в контексте: {len(imgs)}.\n"
+                "📊 Презентация по тексту, без картинок: «сделай презентацию про вулканы на 8 слайдов».\n"
+                "📄 Документ из твоих фото: пришли снимки и напиши «сделай pdf из этих фото».\n"
+                "Также умею word, excel, html, txt, md, csv, zip.\n"
+                "Переименование: «переименуй в \"ДЗ Иванов Тимофей\"».\n"
+                "🧹 Очистить контекст — стереть историю и картинки только у себя.",
+                reply_markup=NEURO_KB,
+            )
+            return
+        if text == "🆘 Техподдержка":
+            ud["flow"] = "support"
+            for admin_id in sorted(ADMIN_IDS):
+                try:
+                    await context.bot.send_message(admin_id, f"🆘 {user.full_name} (id: {user.id}) открыл обращение.")
+                except TelegramError:
+                    continue
+            await message.reply_text("🛠 Режим поддержки. Пиши вопрос — он уйдёт админу.", reply_markup=SUPPORT_KB)
+            return
+        if text == "✍️ Добавить фразу":
+            ud["flow"] = "phrase_menu"
+            await message.reply_text("✍️ Что добавляем?", reply_markup=PHRASE_KB)
+            return
+        if text == "⬆️ Добавить верхнюю":
+            ud["flow"] = "wait_top"
+            await message.reply_text("⬆️ Пришли ВЕРХНЮЮ фразу:", reply_markup=PHRASE_KB)
+            return
+        if text == "⬇️ Добавить нижнюю":
+            ud["flow"] = "wait_bottom"
+            await message.reply_text("⬇️ Пришли НИЖНЮЮ фразу:", reply_markup=PHRASE_KB)
+            return
+        if not is_admin(user.id):
             if is_private:
                 await message.reply_text("ℹ️ Используй кнопки меню или /start.", reply_markup=main_kb(user.id))
+            return
+        if text == "🗑 Удалить шаблон" and is_super_admin(user.id):
+            ud["flow"] = "admin_delete"
+            await show_template_page(context, chat.id, "del", 0)
+            return
+        if text == "🗑 Очистить всё" and is_super_admin(user.id):
+            ud["pending"] = {"type": "clear"}
+            await message.reply_text("⚠️ Удалить ВСЕ шаблоны и превью?", reply_markup=CONFIRM_KB)
+            return
+        if text == "🗑 Удалить фразу" and is_super_admin(user.id):
+            ud["flow"] = "phrase_admin"
+            await send_phrase_menu(context, chat.id)
+            return
+        if text == "📊 Статистика":
+            stats = build_stats_text(len(await asyncio.to_thread(list_templates)),
+                                     len(await asyncio.to_thread(users_snapshot)))
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("♻️ Сбросить счётчики токенов", callback_data="usagereset")]])
+            await message.reply_text(stats, reply_markup=kb)
+            return
+        if text == "👥 Статистика по юзерам" and is_super_admin(user.id):
+            txt, kb = await asyncio.to_thread(user_stats_list, 0)
+            await message.reply_text(txt, reply_markup=kb)
+            return
+        if text == "📢 Рассылка":
+            ud["flow"] = "wait_broadcast"
+            await message.reply_text(f"📢 Пришли текст рассылки (до {BROADCAST_MAX_LEN} символов).",
+                                     reply_markup=ADMIN_SUPER_KB if is_super_admin(user.id) else ADMIN_LITE_KB)
+            return
+        if text == "➕ Назначить админа" and is_super_admin(user.id):
+            ud["flow"] = "wait_add_admin"
+            await message.reply_text("➕ Пришли ID пользователя:", reply_markup=ADMIN_SUPER_KB)
+            return
+        if text == "➖ Снять админа" and is_super_admin(user.id):
+            ud["flow"] = "wait_rm_admin"
+            await message.reply_text("➖ Пришли ID пользователя:", reply_markup=ADMIN_SUPER_KB)
+            return
+        if is_private:
+            await message.reply_text("ℹ️ Используй кнопки меню или /start.", reply_markup=main_kb(user.id))
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4391,6 +4420,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     parts = q.data.split(":")
     cmd = parts[0]
     ud = context.user_data
+
     if cmd in {"genadd", "gendel", "genagain"} and len(parts) == 2:
         gen_id = parts[1]
         item = await asyncio.to_thread(gen_ram_get, gen_id)
@@ -4437,9 +4467,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await q.answer("🔁 Рисую новый вариант…")
         spawn_background(context, generate_picture(context, chat_id, ud, q.message, prompt, _busy_held=True))
         return
+
     if cmd == "noop":
         await q.answer()
         return
+
     super_cmds = {"del", "delnav", "delcancel", "ph", "phnav", "phdel", "phmenu", "clearall", "ustat", "ustatu"}
     admin_cmds = super_cmds | {"nsmodel", "nstemp", "nstempask", "nsthink", "nsagent", "nssearch", "usagereset"}
     if cmd in admin_cmds:
@@ -4449,142 +4481,142 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if cmd not in super_cmds and not is_admin(user_id):
             await q.answer("Нет доступа.", show_alert=True)
             return
-        await q.answer()
-        async with chat_lock(context, chat_id):
-            try:
-                if cmd == "ustat" and len(parts) == 2:
-                    txt, kb = await asyncio.to_thread(user_stats_list, int(parts[1]))
-                    await finish_callback(q, context, txt, kb)
-                    return
-                if cmd == "ustatu" and len(parts) == 2:
-                    txt, kb = await asyncio.to_thread(user_stats_view, int(parts[1]))
-                    await finish_callback(q, context, txt, kb)
-                    return
-                if cmd == "nsback":
-                    if ud.get("flow") == "neuro":
-                        await safe_delete(context, chat_id, q.message.message_id)
-                        await context.bot.send_message(chat_id, "🤖 Нейрофей слушает.", reply_markup=NEURO_KB)
-                    else:
-                        await finish_callback(q, context, "🛠 Админ-панель:",
-                                              ADMIN_SUPER_KB if is_super_admin(user_id) else ADMIN_LITE_KB)
-                    return
-                if cmd in {"nsmodel", "nstemp", "nstempask", "nsthink", "nsagent", "nssearch"}:
-                    s = get_user_settings(user_id)
-                    if cmd == "nsmodel" and len(parts) == 2 and parts[1] in MODEL_REGISTRY:
-                        update_user_settings(user_id, model=parts[1])
-                    elif cmd == "nstemp" and len(parts) == 2:
-                        delta = 0.1 if parts[1] == "up" else -0.1
-                        update_user_settings(user_id, temperature=round(max(0.0, min(2.0, float(s["temperature"]) + delta)), 2))
-                    elif cmd == "nstempask":
-                        ud["prev_flow"] = ud.get("flow")
-                        ud["flow"] = "wait_temp"
-                        await finish_callback(q, context, "🌡 Пришли число от 0 до 2 (например 0.7).")
-                        return
-                    elif cmd == "nsthink":
-                        update_user_settings(user_id, thinking=not s["thinking"])
-                    elif cmd == "nsagent":
-                        update_user_settings(user_id, agent=not s["agent"])
-                    elif cmd == "nssearch":
-                        update_user_settings(user_id, search=not s["search"])
-                    txt, kb = neuro_settings_view(user_id)
-                    await finish_callback(q, context, txt, kb)
-                    return
-                if cmd == "usagereset":
-                    ud["pending"] = {"type": "usagereset"}
-                    await finish_callback(q, context, "♻️ Обнулить все счётчики токенов (общие и по юзерам)?", CONFIRM_KB)
-                    return
-                if cmd in {"pick", "del"} and len(parts) == 3:
-                    mode = "pick" if cmd == "pick" else "del"
-                    page, offset = int(parts[1]), int(parts[2])
-                    files = await asyncio.to_thread(list_templates)
-                    index = page * PAGE_SIZE + offset
-                    if index >= len(files) or not os.path.exists(files[index]):
-                        await finish_callback(q, context, "⚠️ Шаблон уже удалён.")
-                        return
-                    path = files[index]
-                    if mode == "pick":
-                        ud["chosen_template"] = path
-                        ud["flow"] = "caption"
-                        await safe_delete(context, chat_id, q.message.message_id)
-                        await context.bot.send_message(chat_id, f"✅ Выбран шаблон №{index + 1}.\n" + CAPTION_HELP,
-                                                       reply_markup=CAPTION_KB)
-                    else:
-                        ud["pending"] = {"type": "template", "path": path, "number": index + 1}
-                        await finish_callback(q, context, f"🗑 Удалить шаблон №{index + 1}?", CONFIRM_KB)
-                    return
-                if cmd in {"picknav", "delnav"} and len(parts) == 2:
-                    await show_template_page(context, chat_id, "pick" if cmd == "picknav" else "del",
-                                             int(parts[1]), q.message.message_id)
-                    return
-                if cmd in {"pickcancel", "delcancel"}:
-                    ud.pop("chosen_template", None)
-                    ud["flow"] = None
+    await q.answer()
+    async with chat_lock(context, chat_id):
+        try:
+            if cmd == "ustat" and len(parts) == 2:
+                txt, kb = await asyncio.to_thread(user_stats_list, int(parts[1]))
+                await finish_callback(q, context, txt, kb)
+                return
+            if cmd == "ustatu" and len(parts) == 2:
+                txt, kb = await asyncio.to_thread(user_stats_view, int(parts[1]))
+                await finish_callback(q, context, txt, kb)
+                return
+            if cmd == "nsback":
+                if ud.get("flow") == "neuro":
                     await safe_delete(context, chat_id, q.message.message_id)
-                    await go_home(context, chat_id, user_id)
+                    await context.bot.send_message(chat_id, "🤖 Нейрофей слушает.", reply_markup=NEURO_KB)
+                else:
+                    await finish_callback(q, context, "🛠 Админ-панель:",
+                                          ADMIN_SUPER_KB if is_super_admin(user_id) else ADMIN_LITE_KB)
+                return
+            if cmd in {"nsmodel", "nstemp", "nstempask", "nsthink", "nsagent", "nssearch"}:
+                s = get_user_settings(user_id)
+                if cmd == "nsmodel" and len(parts) == 2 and parts[1] in MODEL_REGISTRY:
+                    update_user_settings(user_id, model=parts[1])
+                elif cmd == "nstemp" and len(parts) == 2:
+                    delta = 0.1 if parts[1] == "up" else -0.1
+                    update_user_settings(user_id, temperature=round(max(0.0, min(2.0, float(s["temperature"]) + delta)), 2))
+                elif cmd == "nstempask":
+                    ud["prev_flow"] = ud.get("flow")
+                    ud["flow"] = "wait_temp"
+                    await finish_callback(q, context, "🌡 Пришли число от 0 до 2 (например 0.7).")
                     return
-                if cmd == "phmenu":
+                elif cmd == "nsthink":
+                    update_user_settings(user_id, thinking=not s["thinking"])
+                elif cmd == "nsagent":
+                    update_user_settings(user_id, agent=not s["agent"])
+                elif cmd == "nssearch":
+                    update_user_settings(user_id, search=not s["search"])
+                txt, kb = neuro_settings_view(user_id)
+                await finish_callback(q, context, txt, kb)
+                return
+            if cmd == "usagereset":
+                ud["pending"] = {"type": "usagereset"}
+                await finish_callback(q, context, "♻️ Обнулить все счётчики токенов (общие и по юзерам)?", CONFIRM_KB)
+                return
+            if cmd in {"pick", "del"} and len(parts) == 3:
+                mode = "pick" if cmd == "pick" else "del"
+                page, offset = int(parts[1]), int(parts[2])
+                files = await asyncio.to_thread(list_templates)
+                index = page * PAGE_SIZE + offset
+                if index >= len(files) or not os.path.exists(files[index]):
+                    await finish_callback(q, context, "⚠️ Шаблон уже удалён.")
+                    return
+                path = files[index]
+                if mode == "pick":
+                    ud["chosen_template"] = path
+                    ud["flow"] = "caption"
                     await safe_delete(context, chat_id, q.message.message_id)
-                    await send_phrase_menu(context, chat_id)
+                    await context.bot.send_message(chat_id, f"✅ Выбран шаблон №{index + 1}.\n" + CAPTION_HELP,
+                                                   reply_markup=CAPTION_KB)
+                else:
+                    ud["pending"] = {"type": "template", "path": path, "number": index + 1}
+                    await finish_callback(q, context, f"🗑 Удалить шаблон №{index + 1}?", CONFIRM_KB)
+                return
+            if cmd in {"picknav", "delnav"} and len(parts) == 2:
+                await show_template_page(context, chat_id, "pick" if cmd == "picknav" else "del",
+                                         int(parts[1]), q.message.message_id)
+                return
+            if cmd in {"pickcancel", "delcancel"}:
+                ud.pop("chosen_template", None)
+                ud["flow"] = None
+                await safe_delete(context, chat_id, q.message.message_id)
+                await go_home(context, chat_id, user_id)
+                return
+            if cmd == "phmenu":
+                await safe_delete(context, chat_id, q.message.message_id)
+                await send_phrase_menu(context, chat_id)
+                return
+            if cmd == "ph" and len(parts) == 3:
+                txt, kb = phrase_page_view(parts[1] if parts[1] in {"top", "bottom"} else "top", int(parts[2]))
+                await finish_callback(q, context, txt, kb)
+                return
+            if cmd == "phnav" and len(parts) == 3:
+                txt, kb = phrase_page_view(parts[1], int(parts[2]))
+                await finish_callback(q, context, txt, kb)
+                return
+            if cmd == "phdel" and len(parts) == 3:
+                kind, index = parts[1], int(parts[2])
+                phrases = get_phrases(kind)
+                if index < 0 or index >= len(phrases):
+                    await finish_callback(q, context, "⚠️ Фраза уже изменена.")
                     return
-                if cmd == "ph" and len(parts) == 3:
-                    txt, kb = phrase_page_view(parts[1] if parts[1] in {"top", "bottom"} else "top", int(parts[2]))
-                    await finish_callback(q, context, txt, kb)
+                ud["pending"] = {"type": "phrase", "kind": kind, "phrase": phrases[index]}
+                await finish_callback(q, context, f"🗑 Удалить фразу?\n«{phrases[index]}»", CONFIRM_KB)
+                return
+            if cmd == "clearall":
+                ud["pending"] = {"type": "clear"}
+                await finish_callback(q, context, "⚠️ Удалить все шаблоны?", CONFIRM_KB)
+                return
+            if cmd == "cancelconfirm":
+                ud.pop("pending", None)
+                await finish_callback(q, context, "❌ Отменено.")
+                return
+            if cmd == "confirm":
+                pending = ud.pop("pending", None)
+                if not pending:
+                    await finish_callback(q, context, "⚠️ Нет действия для подтверждения.")
                     return
-                if cmd == "phnav" and len(parts) == 3:
-                    txt, kb = phrase_page_view(parts[1], int(parts[2]))
-                    await finish_callback(q, context, txt, kb)
-                    return
-                if cmd == "phdel" and len(parts) == 3:
-                    kind, index = parts[1], int(parts[2])
-                    phrases = get_phrases(kind)
-                    if index < 0 or index >= len(phrases):
-                        await finish_callback(q, context, "⚠️ Фраза уже изменена.")
-                        return
-                    ud["pending"] = {"type": "phrase", "kind": kind, "phrase": phrases[index]}
-                    await finish_callback(q, context, f"🗑 Удалить фразу?\n«{phrases[index]}»", CONFIRM_KB)
-                    return
-                if cmd == "clearall":
-                    ud["pending"] = {"type": "clear"}
-                    await finish_callback(q, context, "⚠️ Удалить все шаблоны?", CONFIRM_KB)
-                    return
-                if cmd == "cancelconfirm":
-                    ud.pop("pending", None)
-                    await finish_callback(q, context, "❌ Отменено.")
-                    return
-                if cmd == "confirm":
-                    pending = ud.pop("pending", None)
-                    if not pending:
-                        await finish_callback(q, context, "⚠️ Нет действия для подтверждения.")
-                        return
-                    action = pending.get("type")
-                    if action == "phrase":
-                        ok = await asyncio.to_thread(delete_phrase_sync, pending["kind"], pending["phrase"])
-                        txt, kb = phrase_page_view(pending["kind"], 0)
-                        await finish_callback(q, context, ("✅ Удалено.\n" if ok else "⚠️ Уже удалено.\n") + txt, kb)
-                    elif action == "template":
-                        await asyncio.to_thread(delete_template_file, pending["path"])
-                        await finish_callback(q, context, f"🗑 Шаблон №{pending['number']} удалён.")
-                    elif action == "clear":
-                        count = await asyncio.to_thread(clear_all_templates)
-                        await finish_callback(q, context, f"🗑 Удалено шаблонов: {count}.")
-                    elif action == "broadcast":
-                        spawn_background(context, broadcast_worker(context, chat_id, pending["text"]))
-                        await finish_callback(q, context, "📢 Рассылка запущена в фоне.")
-                    elif action == "usagereset":
-                        await asyncio.to_thread(usage_reset)
-                        await finish_callback(q, context, "♻️ Счётчики обнулены.")
-                    else:
-                        await finish_callback(q, context, "⚠️ Неизвестное действие.")
-                    return
-                if cmd == "home":
-                    ud.clear()
-                    await safe_delete(context, chat_id, q.message.message_id)
-                    await go_home(context, chat_id, user_id)
-                    return
-            except (ValueError, IndexError, KeyError):
-                await finish_callback(q, context, "⚠️ Некорректная кнопка. Открой меню заново.")
-            except Exception:
-                await finish_callback(q, context, "❌ Внутренняя ошибка. Попробуй /start.")
+                action = pending.get("type")
+                if action == "phrase":
+                    ok = await asyncio.to_thread(delete_phrase_sync, pending["kind"], pending["phrase"])
+                    txt, kb = phrase_page_view(pending["kind"], 0)
+                    await finish_callback(q, context, ("✅ Удалено.\n" if ok else "⚠️ Уже удалено.\n") + txt, kb)
+                elif action == "template":
+                    await asyncio.to_thread(delete_template_file, pending["path"])
+                    await finish_callback(q, context, f"🗑 Шаблон №{pending['number']} удалён.")
+                elif action == "clear":
+                    count = await asyncio.to_thread(clear_all_templates)
+                    await finish_callback(q, context, f"🗑 Удалено шаблонов: {count}.")
+                elif action == "broadcast":
+                    spawn_background(context, broadcast_worker(context, chat_id, pending["text"]))
+                    await finish_callback(q, context, "📢 Рассылка запущена в фоне.")
+                elif action == "usagereset":
+                    await asyncio.to_thread(usage_reset)
+                    await finish_callback(q, context, "♻️ Счётчики обнулены.")
+                else:
+                    await finish_callback(q, context, "⚠️ Неизвестное действие.")
+                return
+            if cmd == "home":
+                ud.clear()
+                await safe_delete(context, chat_id, q.message.message_id)
+                await go_home(context, chat_id, user_id)
+                return
+        except (ValueError, IndexError, KeyError):
+            await finish_callback(q, context, "⚠️ Некорректная кнопка. Открой меню заново.")
+        except Exception:
+            await finish_callback(q, context, "❌ Внутренняя ошибка. Попробуй /start.")
 
 
 async def memo_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4743,7 +4775,7 @@ async def run_all() -> None:
             await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         s = get_user_settings(SUPER_ADMIN)
         print(
-            f"✅ Мемофей v10.13. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
+            f"✅ Мемофей v10.12. Модель: {provider_config(s)['label']}. Админов: {len(ADMIN_IDS)}. "
             f"HEIC: {'вкл' if HEIC_SUPPORTED else 'выкл'}. "
             f"docx {'✓' if has_docx() else '✗'} xlsx {'✓' if has_xlsx() else '✗'} pptx {'✓' if has_pptx() else '✗'}. "
             f"Supabase: {'вкл' if SUPABASE_ENABLED else 'выкл'}. "
