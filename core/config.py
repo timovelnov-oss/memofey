@@ -35,8 +35,28 @@ _ROOT = Path(__file__).resolve().parents[1]
 if not (_ROOT / "web").is_dir() and (_ROOT.parent / "web").is_dir():
     _ROOT = _ROOT.parent
 BASE_DIR = Path(_env("NEUROFEEY_DIR", str(_ROOT)) or str(_ROOT))
-DATA_DIR = Path(_env("MEMOFEY_DIR", str(BASE_DIR / "data"))
-                or str(BASE_DIR / "data"))
+
+
+def _default_data_dir() -> Path:
+    """Где хранить базу и файлы.
+
+    На Render диск монтируют в /data — если он есть и доступен на запись,
+    берём его: иначе база окажется внутри контейнера и сотрётся при деплое.
+    """
+    mounted = Path("/data")
+    try:
+        if mounted.is_dir():
+            probe = mounted / ".write-test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return mounted
+    except OSError:
+        pass
+    return BASE_DIR / "data"
+
+
+DATA_DIR = Path(_env("MEMOFEY_DIR", str(_default_data_dir()))
+                or str(_default_data_dir()))
 WORKSPACE_DIR = Path(_env("AGENT_WORKSPACE", str(DATA_DIR / "workspaces"))
                      or str(DATA_DIR / "workspaces"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
