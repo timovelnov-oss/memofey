@@ -114,6 +114,18 @@ async def health() -> Response:
     return Response("OK", media_type="text/plain", headers={"Cache-Control": "no-store"})
 
 
+# Render и балансировщики проверяют живость HEAD-запросом. FastAPI на GET
+# отвечает на HEAD только для статики, поэтому добавляем явно: иначе сервис
+# видится мёртвым и Render держит старую копию рядом с новой — а два бота
+# на одном токене конфликтуют в getUpdates.
+@app.head("/")
+@app.head("/health")
+@app.head("/ping")
+@app.head("/api/health")
+async def head_probe() -> Response:
+    return Response(status_code=200, headers={"Cache-Control": "no-store"})
+
+
 # --- Статика веб-версии -----------------------------------------------------
 if config.WEB_DIR.exists():
     assets = config.WEB_DIR / "assets"
