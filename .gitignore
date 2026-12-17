@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+data/neurofei.db*
+data/workspaces/
+data/neuro_context/
+data/user_templates/
+.env

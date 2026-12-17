@@ -1,0 +1,346 @@
+"""HTTP-клиент к провайдерам: стрим, tools, ретраи, деградация payload."""
+from __future__ import annotations
+
+import json
+import time
+from typing import AsyncIterator, Optional
+
+import httpx
+
+from . import config, registry
+
+_HEADERS = {"User-Agent": "Neurofey/0.1 (+app)"}
+
+
+class LLMError(Exception):
+    def __init__(self, message: str, status: int = 0, retryable: bool = False):
+        super().__init__(message)
+        self.status = status
+        self.retryable = retryable
+
+
+def _payload(model: registry.Model, messages: list, temperature: float, top_p: float,
+             max_tokens: int, thinking: bool, stream: bool,
+             tools: Optional[list] = None) -> dict:
+    body: dict = {
+        "model": model.model_id,
+        "messages": messages,
+        "temperature": max(0.0, min(2.0, float(temperature))),
+        "top_p": max(0.01, min(1.0, float(top_p))),
+        "max_tokens": int(max_tokens),
+        "stream": stream,
+    }
+    if model.provider == "groq":
+        body["reasoning_effort"] = "low" if thinking else "none"
+        body["reasoning_format"] = "hidden"
+    elif thinking:
+        body["reasoning_effort"] = "medium"
+    if stream:
+        body["stream_options"] = {"include_usage": True}
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
+    return body
+
+
+def _degrade(body: dict, err: str) -> bool:
+    low = err.lower()
+    changed = False
+    if any(k in low for k in ("reasoning", "effort")):
+        for k in ("reasoning_effort", "reasoning_format"):
+            if body.pop(k, None) is not None:
+                changed = True
+    if "max_tokens" in low and "max_tokens" in body:
+        body["max_completion_tokens"] = body.pop("max_tokens")
+        changed = True
+    if "max_completion_tokens" in low:
+        body["max_tokens"] = body.pop("max_completion_tokens", body.get("max_tokens", 2048))
+        changed = True
+    if "stream_options" in low or "include_usage" in low:
+        if body.pop("stream_options", None) is not None:
+            changed = True
+    if "top_p" in low and "top_p" in body:
+        body.pop("top_p")
+        changed = True
+    if "temperature" in low and "unsupported" in low:
+        body.pop("temperature", None)
+        changed = True
+    if not changed and any(k in low for k in ("unsupported", "unknown", "unrecognized", "invalid")):
+        for k in ("reasoning_effort", "reasoning_format", "stream_options", "top_p"):
+            if body.pop(k, None) is not None:
+                changed = True
+    return changed
+
+
+def _provider(model: registry.Model) -> registry.Provider:
+    return registry.PROVIDERS[model.provider]
+
+
+def _headers(provider: registry.Provider) -> dict:
+    return {**_HEADERS, "Authorization": f"Bearer {provider.api_key}",
+            "Content-Type": "application/json"}
+
+
+def _extract_error(status: int, text: str) -> str:
+    try:
+        data = json.loads(text)
+        err = data.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("type") or ""
+            code = err.get("code")
+            return f"HTTP {status}: {msg}" + (f" ({code})" if code else "")
+        if isinstance(err, str):
+            return f"HTTP {status}: {err}"
+    except ValueError:
+        pass
+    return f"HTTP {status}: {(text or '')[:200]}"
+
+
+def estimate_tokens(text: str) -> int:
+    return max(1, len(text or "") // 3)
+
+
+def messages_tokens(messages: list) -> int:
+    total = 0
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, str):
+            total += estimate_tokens(content)
+        elif isinstance(content, list):
+            for part in content:
+                if part.get("type") == "text":
+                    total += estimate_tokens(part.get("text", ""))
+                elif part.get("type") == "image_url":
+                    total += 900
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            total += estimate_tokens(str(fn.get("arguments") or "")) + 10
+    return total
+
+
+async def stream_chat(model: registry.Model, messages: list, *,
+                      temperature: float = 0.4, top_p: float = 1.0,
+                      max_tokens: int = 4096, thinking: bool = False,
+                      tools: Optional[list] = None) -> AsyncIterator[dict]:
+    """Отдаёт события: delta / reasoning / usage / tool_calls / done / error.
+
+    Стрим идёт от провайдера как есть; вызывающий слой решает, что показывать.
+    """
+    provider = _provider(model)
+    if not provider.available:
+        raise LLMError(f"Не задан {provider.env_name}.", status=0)
+
+    body = _payload(model, messages, temperature, top_p, max_tokens, thinking,
+                    stream=True, tools=tools)
+    last_error = "Неизвестная ошибка провайдера."
+    timeout = httpx.Timeout(config.AI_REQUEST_TIMEOUT, connect=config.AI_CONNECT_TIMEOUT)
+
+    for attempt in range(3):
+        text_parts: list[str] = []
+        reasoning_chars = 0
+        usage: dict = {}
+        tool_acc: dict[int, dict] = {}
+        finished = False
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream("POST", provider.url, headers=_headers(provider),
+                                         json=body) as resp:
+                    if resp.status_code != 200:
+                        raw = await resp.aread()
+                        err = _extract_error(resp.status_code, raw.decode("utf-8", "replace"))
+                        if resp.status_code in (400,) and attempt < 2 and _degrade(body, err):
+                            last_error = err
+                            continue
+                        raise LLMError(
+                            err, status=resp.status_code,
+                            retryable=resp.status_code == 429 or resp.status_code >= 500)
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            finished = True
+                            break
+                        try:
+                            chunk = json.loads(data)
+                        except ValueError:
+                            continue
+                        if chunk.get("error"):
+                            raise LLMError(str(chunk["error"])[:200], status=400)
+                        if chunk.get("usage"):
+                            usage = chunk["usage"]
+                        for choice in chunk.get("choices") or []:
+                            delta = choice.get("delta") or {}
+                            rp = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                            if rp:
+                                reasoning_chars += len(rp)
+                                yield {"type": "reasoning", "text": rp}
+                            piece = delta.get("content") or ""
+                            if piece:
+                                text_parts.append(piece)
+                                yield {"type": "delta", "text": piece}
+                            for tc in delta.get("tool_calls") or []:
+                                idx = int(tc.get("index") or 0)
+                                slot = tool_acc.setdefault(
+                                    idx, {"id": "", "name": "", "arguments": ""})
+                                if tc.get("id"):
+                                    slot["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["name"] += fn["name"]
+                                if fn.get("arguments"):
+                                    slot["arguments"] += fn["arguments"]
+            finished = True
+        except LLMError as exc:
+            if exc.status == 400 and attempt < 2 and _degrade(body, str(exc)):
+                last_error = str(exc)
+                continue
+            if exc.retryable and attempt < 2:
+                last_error = str(exc)
+                await _sleep(2.0 + attempt * 2)
+                continue
+            raise
+        except httpx.HTTPError as exc:
+            last_error = f"Сеть: {str(exc)[:150]}"
+            if attempt < 2:
+                await _sleep(2.0)
+                continue
+            raise LLMError(last_error, status=0, retryable=True) from exc
+
+        text = "".join(text_parts).strip()
+        tool_calls = []
+        for idx in sorted(tool_acc):
+            slot = tool_acc[idx]
+            if slot["name"]:
+                tool_calls.append({
+                    "id": slot["id"] or f"call_{idx}",
+                    "type": "function",
+                    "function": {"name": slot["name"],
+                                 "arguments": slot["arguments"] or "{}"},
+                })
+        tin, tout, treas = _usage_numbers(usage)
+        if not usage and text:
+            tin = messages_tokens(messages)
+            tout = estimate_tokens(text) + reasoning_chars // 3
+        if treas and tout < treas:
+            tout = treas
+        yield {"type": "done", "text": text, "tool_calls": tool_calls,
+               "usage": {"tokens_in": tin, "tokens_out": tout, "tokens_reason": treas,
+                         "estimated": not usage},
+               "finished": finished}
+        return
+
+    raise LLMError(last_error, retryable=True)
+
+
+async def _sleep(seconds: float) -> None:
+    import asyncio
+    await asyncio.sleep(seconds)
+
+
+def _usage_numbers(usage: dict) -> tuple[int, int, int]:
+    tin = int(usage.get("prompt_tokens") or 0)
+    tout = int(usage.get("completion_tokens") or 0)
+    det = usage.get("completion_tokens_details") or {}
+    return tin, tout, int(det.get("reasoning_tokens") or 0)
+
+
+async def complete(model: registry.Model, messages: list, *,
+                   temperature: float = 0.4, top_p: float = 1.0,
+                   max_tokens: int = 2048, thinking: bool = False,
+                   tools: Optional[list] = None) -> dict:
+    """Нестримовый вызов — для утилит: заголовки чатов, сжатие контекста."""
+    provider = _provider(model)
+    if not provider.available:
+        raise LLMError(f"Не задан {provider.env_name}.")
+    body = _payload(model, messages, temperature, top_p, max_tokens, thinking,
+                    stream=False, tools=tools)
+    timeout = httpx.Timeout(config.AI_REQUEST_TIMEOUT, connect=config.AI_CONNECT_TIMEOUT)
+    last_error = "Неизвестная ошибка."
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(provider.url, headers=_headers(provider), json=body)
+            if resp.status_code == 200:
+                data = resp.json()
+                choice = (data.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                usage = data.get("usage") or {}
+                tin, tout, treas = _usage_numbers(usage)
+                text = (msg.get("content") or "").strip()
+                if not usage:
+                    tin = messages_tokens(messages)
+                    tout = estimate_tokens(text)
+                calls = []
+                for i, tc in enumerate(msg.get("tool_calls") or []):
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        calls.append({"id": tc.get("id") or f"call_{i}", "type": "function",
+                                      "function": {"name": fn["name"],
+                                                   "arguments": fn.get("arguments") or "{}"}})
+                return {"content": text, "tool_calls": calls,
+                        "usage": {"tokens_in": tin, "tokens_out": tout,
+                                  "tokens_reason": treas, "estimated": not usage}}
+            err = _extract_error(resp.status_code, resp.text)
+            if resp.status_code == 400 and attempt < 2 and _degrade(body, err):
+                last_error = err
+                continue
+            if (resp.status_code == 429 or resp.status_code >= 500) and attempt < 2:
+                last_error = err
+                await _sleep(2.0 + attempt * 2)
+                continue
+            raise LLMError(err, status=resp.status_code,
+                           retryable=resp.status_code == 429 or resp.status_code >= 500)
+        except httpx.HTTPError as exc:
+            last_error = f"Сеть: {str(exc)[:150]}"
+            if attempt < 2:
+                await _sleep(2.0)
+                continue
+            raise LLMError(last_error, retryable=True) from exc
+    raise LLMError(last_error, retryable=True)
+
+
+async def tavily_search(query: str) -> dict:
+    if not config.TAVILY_API_KEY:
+        return {"error": "Поиск недоступен: не задан TAVILY_API_KEY."}
+    payload = {"query": query[:400], "max_results": config.SEARCH_MAX_RESULTS,
+               "search_depth": "basic", "include_answer": False}
+    timeout = httpx.Timeout(30.0, connect=config.AI_CONNECT_TIMEOUT)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(
+                config.TAVILY_URL,
+                headers={"Authorization": f"Bearer {config.TAVILY_API_KEY}",
+                         "Content-Type": "application/json", **_HEADERS},
+                json=payload,
+            )
+    except httpx.HTTPError as exc:
+        return {"error": f"Сеть: {str(exc)[:120]}"}
+    if resp.status_code != 200:
+        return {"error": f"HTTP {resp.status_code}"}
+    data = resp.json()
+    results = [{"title": str(r.get("title") or "")[:200],
+                "url": str(r.get("url") or "")[:300],
+                "content": str(r.get("content") or "")[:700]}
+               for r in (data.get("results") or [])[:config.SEARCH_MAX_RESULTS]]
+    return {"results": results}
+
+
+async def probe_models(model: Optional[registry.Model] = None) -> dict:
+    """Быстрая проверка ключей провайдеров."""
+    out = {}
+    for key, prov in registry.PROVIDERS.items():
+        if not prov.available:
+            out[key] = {"ok": False, "error": f"нет {prov.env_name}"}
+            continue
+        try:
+            timeout = httpx.Timeout(20.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.get(prov.url.replace("/chat/completions", "/models"),
+                                        headers=_headers(prov))
+            out[key] = {"ok": resp.status_code == 200, "status": resp.status_code}
+        except httpx.HTTPError as exc:
+            out[key] = {"ok": False, "error": str(exc)[:100]}
+    return out

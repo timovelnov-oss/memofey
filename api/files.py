@@ -1,0 +1,159 @@
+"""Файлы: загрузка, список, скачивание, удаление, рабочая папка агента."""
+from __future__ import annotations
+
+import base64
+import io
+import shutil
+from typing import Optional
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import Response
+
+from core import auth, config, store, workspace
+
+router = APIRouter(prefix="/api/files", tags=["files"])
+
+
+def _thumb(data: bytes, side: int = 512) -> Optional[str]:
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(data)) as img:
+            img = ImageOps.exif_transpose(img)
+            img.load()
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.thumbnail((side, side))
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=78, optimize=True)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@router.get("")
+async def list_files(chat_id: Optional[str] = None,
+                     user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    files = await store.list_files(uid, chat_id)
+    count, size = await store.files_usage(uid)
+    return {"files": files, "count": count, "bytes": size,
+            "quota_bytes": config.WORKSPACE_QUOTA_BYTES,
+            "workspace_bytes": workspace.dir_size(uid)}
+
+
+@router.post("/upload")
+async def upload(file: UploadFile = File(...),
+                 chat_id: Optional[str] = Query(default=None),
+                 user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "Пустой файл")
+    if len(raw) > config.MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"Файл больше {config.MAX_UPLOAD_BYTES // 1024 // 1024} МБ")
+    _, used_bytes = await store.files_usage(uid)
+    if used_bytes + len(raw) > config.WORKSPACE_QUOTA_BYTES:
+        raise HTTPException(413, "Закончилось место в хранилище")
+
+    name = workspace.sanitize(file.filename or "file.bin", "file.bin")
+    rel = f"uploads/{name}"
+    try:
+        saved = workspace.write_file(uid, rel, raw)
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    mime = file.content_type or workspace.guess_mime(name)
+    row = await store.add_file(uid, name, saved["path"], len(raw), mime, chat_id)
+    row["thumb"] = _thumb(raw) if mime.startswith("image/") else None
+    row["is_text"] = workspace.is_text_ext(name)
+    return {"file": row}
+
+
+@router.get("/{file_id}/download")
+async def download(file_id: str, user: dict = Depends(auth.current_user)) -> Response:
+    uid = int(user["id"])
+    row = await store.get_file(file_id, uid)
+    if not row:
+        raise HTTPException(404, "Файл не найден")
+    try:
+        data, name, mime = workspace.export_to(uid, row["path"])
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return Response(content=data, media_type=mime, headers={
+        "Content-Disposition": f'attachment; filename="{name.encode("utf-8").decode("latin-1", "ignore")}"',
+        "Content-Length": str(len(data)),
+    })
+
+
+@router.get("/{file_id}/raw")
+async def raw(file_id: str, user: dict = Depends(auth.current_user)) -> Response:
+    uid = int(user["id"])
+    row = await store.get_file(file_id, uid)
+    if not row:
+        raise HTTPException(404, "Файл не найден")
+    try:
+        data, name, mime = workspace.export_to(uid, row["path"])
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return Response(content=data, media_type=mime)
+
+
+@router.delete("/{file_id}")
+async def delete(file_id: str, user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    row = await store.delete_file(fid=file_id, tg_id=uid)
+    if not row:
+        raise HTTPException(404, "Файл не найден")
+    try:
+        workspace.delete(uid, row["path"])
+    except workspace.WorkspaceError:
+        pass
+    return {"ok": True}
+
+
+# --- Рабочая папка агента ---------------------------------------------------
+
+@router.get("/workspace/tree")
+async def tree(path: str = "", user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    try:
+        items = workspace.list_tree(uid, path)
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"path": path, "items": items,
+            "used": workspace.dir_size(uid),
+            "quota": config.WORKSPACE_QUOTA_BYTES}
+
+
+@router.get("/workspace/download")
+async def workspace_download(path: str, user: dict = Depends(auth.current_user)) -> Response:
+    uid = int(user["id"])
+    try:
+        data, name, mime = workspace.export_to(uid, path)
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return Response(content=data, media_type=mime, headers={
+        "Content-Disposition": f'attachment; filename="{name}"',
+    })
+
+
+@router.delete("/workspace")
+async def workspace_delete(path: str, user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    if not (await store.get_settings(uid)).get("agent_allow_delete", True):
+        raise HTTPException(403, "Удаление отключено в настройках")
+    try:
+        return workspace.delete(uid, path)
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/workspace/zip")
+async def workspace_zip(payload: dict, user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    paths = payload.get("paths") or []
+    name = str(payload.get("name") or "archive.zip")
+    try:
+        return workspace.zip_files(uid, [str(p) for p in paths], name)
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(400, str(exc)) from exc

@@ -1,0 +1,804 @@
+"""Единое хранилище: юзеры, чаты, сообщения, настройки, лимиты, файлы, устройства.
+
+SQLite в одном процессе на Render. Бот и приложение читают/пишут одни и те же
+таблицы, поэтому синхронизация получается бесплатно.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterable, Optional
+
+import aiosqlite
+
+from . import config, registry
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY,
+    username      TEXT,
+    first_name    TEXT,
+    role          TEXT NOT NULL DEFAULT 'user',
+    banned        INTEGER NOT NULL DEFAULT 0,
+    ban_reason    TEXT,
+    bonus_tokens  INTEGER NOT NULL DEFAULT 0,
+    created_at    REAL NOT NULL,
+    last_seen     REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    data    TEXT NOT NULL,
+    updated REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chats (
+    id         TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title      TEXT NOT NULL DEFAULT 'Новый чат',
+    source     TEXT NOT NULL DEFAULT 'app',
+    pinned     INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id         TEXT PRIMARY KEY,
+    chat_id    TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    role       TEXT NOT NULL,
+    content    TEXT NOT NULL DEFAULT '',
+    meta       TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    seq        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, created_at);
+
+CREATE TABLE IF NOT EXISTS usage (
+    user_id   INTEGER NOT NULL,
+    day       TEXT NOT NULL,
+    model_key TEXT NOT NULL,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    weighted  REAL NOT NULL DEFAULT 0,
+    requests  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, day, model_key)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
+
+CREATE TABLE IF NOT EXISTS files (
+    id         TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL,
+    chat_id    TEXT,
+    name       TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    size       INTEGER NOT NULL DEFAULT 0,
+    mime       TEXT NOT NULL DEFAULT 'application/octet-stream',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_files_user ON files(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS login_codes (
+    code       TEXT PRIMARY KEY,
+    user_id    INTEGER,
+    created_at REAL NOT NULL,
+    used_at    REAL,
+    attempts   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    id         TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL DEFAULT 'Android',
+    created_at REAL NOT NULL,
+    last_seen  REAL NOT NULL,
+    revoked    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
+
+CREATE TABLE IF NOT EXISTS audit (
+    id         TEXT PRIMARY KEY,
+    actor      INTEGER,
+    action     TEXT NOT NULL,
+    target     INTEGER,
+    data       TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_time ON audit(created_at DESC);
+"""
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "model": registry.DEFAULT_MODEL,
+    "temperature": 0.4,
+    "top_p": 1.0,
+    "thinking": False,
+    "agent": True,
+    "search": False,
+    "max_tokens": config.NEURO_MAX_TOKENS,
+    "system_prompt": "",
+    "theme": "dark",
+    "accent": "#7c5cff",
+    "font_size": 15,
+    "send_on_enter": True,
+    "stream": True,
+    "agent_max_steps": config.MAX_AGENT_STEPS,
+    "agent_auto_zip": True,
+    "agent_allow_delete": True,
+    "agent_workspace_quota_mb": 200,
+    "reasoning_view": True,
+}
+
+_conn: Optional[aiosqlite.Connection] = None
+_lock = asyncio.Lock()
+
+
+def now() -> float:
+    return time.time()
+
+
+def today_str() -> str:
+    tz = timezone(timedelta(hours=config.LIMIT_TZ_OFFSET_HOURS))
+    return datetime.now(tz).strftime("%Y-%m-%d")
+
+
+def iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+async def init(db_path: Optional[str] = None) -> None:
+    global _conn
+    if _conn is not None:
+        return
+    path = str(db_path or config.DB_PATH)
+    _conn = await aiosqlite.connect(path)
+    _conn.row_factory = aiosqlite.Row
+    await _conn.executescript(SCHEMA)
+    await _conn.commit()
+
+
+async def close() -> None:
+    global _conn
+    if _conn is not None:
+        await _conn.close()
+        _conn = None
+
+
+def conn() -> aiosqlite.Connection:
+    if _conn is None:
+        raise RuntimeError("store.init() не вызван")
+    return _conn
+
+
+@asynccontextmanager
+async def tx():
+    async with _lock:
+        c = conn()
+        try:
+            yield c
+            await c.commit()
+        except Exception:
+            await c.rollback()
+            raise
+
+
+# --------------------------------------------------------------------------
+# Пользователи
+# --------------------------------------------------------------------------
+
+def _role_for(tg_id: int) -> str:
+    return "superadmin" if config.SUPER_ADMIN_ID and tg_id == config.SUPER_ADMIN_ID else "user"
+
+
+async def upsert_user(tg_id: int, username: Optional[str] = None,
+                      first_name: Optional[str] = None) -> dict:
+    ts = now()
+    async with tx() as c:
+        await c.execute(
+            """INSERT INTO users (id, username, first_name, role, created_at, last_seen)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 username=COALESCE(excluded.username, users.username),
+                 first_name=COALESCE(excluded.first_name, users.first_name),
+                 last_seen=excluded.last_seen""",
+            (tg_id, username, first_name, _role_for(tg_id), ts, ts),
+        )
+        if config.SUPER_ADMIN_ID and tg_id == config.SUPER_ADMIN_ID:
+            await c.execute("UPDATE users SET role='superadmin', banned=0 WHERE id=?", (tg_id,))
+    return await get_user(tg_id)  # type: ignore[return-value]
+
+
+async def get_user(tg_id: int) -> Optional[dict]:
+    c = conn()
+    cur = await c.execute("SELECT * FROM users WHERE id=?", (tg_id,))
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def ensure_user(tg_id: int) -> dict:
+    user = await get_user(tg_id)
+    if user:
+        return user
+    return await upsert_user(tg_id)
+
+
+async def set_role(tg_id: int, role: str, actor: int) -> None:
+    if role not in ("user", "admin", "superadmin"):
+        raise ValueError("bad role")
+    if role == "superadmin" and not (config.SUPER_ADMIN_ID and tg_id == config.SUPER_ADMIN_ID):
+        raise ValueError("superadmin только владелец")
+    async with tx() as c:
+        await c.execute("UPDATE users SET role=? WHERE id=?", (role, tg_id))
+        await c.execute(
+            "INSERT INTO audit (id, actor, action, target, data, created_at) VALUES (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, actor, "set_role", tg_id, json.dumps({"role": role}), now()),
+        )
+
+
+async def set_ban(tg_id: int, banned: bool, reason: str, actor: int) -> None:
+    async with tx() as c:
+        await c.execute(
+            "UPDATE users SET banned=?, ban_reason=? WHERE id=?",
+            (1 if banned else 0, reason or None, tg_id),
+        )
+        await c.execute(
+            "INSERT INTO audit (id, actor, action, target, data, created_at) VALUES (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, actor, "ban" if banned else "unban", tg_id,
+             json.dumps({"reason": reason}), now()),
+        )
+
+
+async def add_bonus_tokens(tg_id: int, amount: int, actor: int, note: str = "") -> int:
+    async with tx() as c:
+        await c.execute(
+            "UPDATE users SET bonus_tokens = MAX(0, bonus_tokens + ?) WHERE id=?",
+            (int(amount), tg_id),
+        )
+        await c.execute(
+            "INSERT INTO audit (id, actor, action, target, data, created_at) VALUES (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, actor, "bonus_tokens", tg_id,
+             json.dumps({"amount": amount, "note": note}), now()),
+        )
+    user = await get_user(tg_id)
+    return int(user["bonus_tokens"]) if user else 0
+
+
+async def list_users(limit: int = 100, offset: int = 0, query: str = "") -> list[dict]:
+    c = conn()
+    if query.strip():
+        q = f"%{query.strip()}%"
+        cur = await c.execute(
+            """SELECT * FROM users
+               WHERE CAST(id AS TEXT) LIKE ? OR COALESCE(username,'') LIKE ? OR COALESCE(first_name,'') LIKE ?
+               ORDER BY last_seen DESC LIMIT ? OFFSET ?""",
+            (q, q, q, limit, offset),
+        )
+    else:
+        cur = await c.execute(
+            "SELECT * FROM users ORDER BY last_seen DESC LIMIT ? OFFSET ?", (limit, offset))
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def all_user_ids() -> list[int]:
+    c = conn()
+    cur = await c.execute("SELECT id FROM users WHERE banned=0")
+    return [int(r["id"]) for r in await cur.fetchall()]
+
+
+# --------------------------------------------------------------------------
+# Настройки
+# --------------------------------------------------------------------------
+
+async def get_settings(tg_id: int) -> dict:
+    c = conn()
+    cur = await c.execute("SELECT data FROM settings WHERE user_id=?", (tg_id,))
+    row = await cur.fetchone()
+    data = dict(DEFAULT_SETTINGS)
+    if row:
+        try:
+            stored = json.loads(row["data"])
+            if isinstance(stored, dict):
+                data.update({k: v for k, v in stored.items() if k in DEFAULT_SETTINGS})
+        except ValueError:
+            pass
+    if data.get("model") not in registry.MODELS:
+        data["model"] = registry.DEFAULT_MODEL
+    return data
+
+
+async def update_settings(tg_id: int, patch: dict) -> dict:
+    current = await get_settings(tg_id)
+    clean = {k: v for k, v in patch.items() if k in DEFAULT_SETTINGS}
+    current.update(clean)
+    async with tx() as c:
+        await c.execute(
+            """INSERT INTO settings (user_id, data, updated) VALUES (?,?,?)
+               ON CONFLICT(user_id) DO UPDATE SET data=excluded.data, updated=excluded.updated""",
+            (tg_id, json.dumps(current, ensure_ascii=False), now()),
+        )
+    return current
+
+
+# --------------------------------------------------------------------------
+# Чаты и сообщения
+# --------------------------------------------------------------------------
+
+async def create_chat(tg_id: int, title: str = "Новый чат", source: str = "app",
+                      chat_id: Optional[str] = None) -> dict:
+    cid = chat_id or uuid.uuid4().hex
+    ts = now()
+    async with tx() as c:
+        await c.execute(
+            "INSERT INTO chats (id, user_id, title, source, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+            (cid, tg_id, title[:120] or "Новый чат", source, ts, ts),
+        )
+    return await get_chat(cid)  # type: ignore[return-value]
+
+
+async def get_chat(chat_id: str) -> Optional[dict]:
+    c = conn()
+    cur = await c.execute(
+        """SELECT ch.*, (SELECT COUNT(*) FROM messages m WHERE m.chat_id=ch.id) AS msg_count
+           FROM chats ch WHERE ch.id=?""", (chat_id,))
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def bot_chat(tg_id: int, create: bool = True) -> Optional[dict]:
+    """Активный чат, в который пишет бот."""
+    c = conn()
+    cur = await c.execute(
+        "SELECT * FROM chats WHERE user_id=? AND source='bot' ORDER BY updated_at DESC LIMIT 1",
+        (tg_id,),
+    )
+    row = await cur.fetchone()
+    if row:
+        return dict(row)
+    if not create:
+        return None
+    return await create_chat(tg_id, "Чат из бота", "bot")
+
+
+async def list_chats(tg_id: int) -> list[dict]:
+    c = conn()
+    cur = await c.execute(
+        """SELECT ch.*, (SELECT COUNT(*) FROM messages m WHERE m.chat_id=ch.id) AS msg_count,
+                  (SELECT content FROM messages m WHERE m.chat_id=ch.id AND m.role='user'
+                   ORDER BY m.created_at ASC LIMIT 1) AS preview
+           FROM chats ch WHERE ch.user_id=?
+           ORDER BY ch.pinned DESC, ch.updated_at DESC""",
+        (tg_id,),
+    )
+    out = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        d["created_at"] = iso(d["created_at"])
+        d["updated_at"] = iso(d["updated_at"])
+        preview = (d.get("preview") or "").replace("\n", " ").strip()
+        d["preview"] = preview[:90]
+        out.append(d)
+    return out
+
+
+async def rename_chat(chat_id: str, tg_id: int, title: str) -> None:
+    async with tx() as c:
+        await c.execute(
+            "UPDATE chats SET title=?, updated_at=? WHERE id=? AND user_id=?",
+            (title[:120] or "Новый чат", now(), chat_id, tg_id),
+        )
+
+
+async def delete_chat(chat_id: str, tg_id: int) -> None:
+    async with tx() as c:
+        await c.execute("DELETE FROM chats WHERE id=? AND user_id=?", (chat_id, tg_id))
+
+
+async def touch_chat(chat_id: str) -> None:
+    async with tx() as c:
+        await c.execute("UPDATE chats SET updated_at=? WHERE id=?", (now(), chat_id))
+
+
+async def set_pinned(chat_id: str, tg_id: int, pinned: bool) -> None:
+    async with tx() as c:
+        await c.execute("UPDATE chats SET pinned=? WHERE id=? AND user_id=?",
+                        (1 if pinned else 0, chat_id, tg_id))
+
+
+async def add_message(chat_id: str, role: str, content: str,
+                      meta: Optional[dict] = None,
+                      message_id: Optional[str] = None) -> dict:
+    mid = message_id or uuid.uuid4().hex
+    ts = now()
+    async with tx() as c:
+        cur = await c.execute("SELECT COALESCE(MAX(seq),0)+1 AS s FROM messages WHERE chat_id=?",
+                              (chat_id,))
+        seq = int((await cur.fetchone())["s"])
+        await c.execute(
+            """INSERT INTO messages (id, chat_id, role, content, meta, created_at, seq)
+               VALUES (?,?,?,?,?,?,?)""",
+            (mid, chat_id, role, content, json.dumps(meta or {}, ensure_ascii=False), ts, seq),
+        )
+        await c.execute("UPDATE chats SET updated_at=? WHERE id=?", (ts, chat_id))
+    return {"id": mid, "chat_id": chat_id, "role": role, "content": content,
+            "meta": meta or {}, "created_at": iso(ts), "seq": seq}
+
+
+async def list_messages(chat_id: str, limit: int = 500) -> list[dict]:
+    c = conn()
+    cur = await c.execute(
+        "SELECT * FROM messages WHERE chat_id=? ORDER BY created_at ASC, seq ASC LIMIT ?",
+        (chat_id, limit),
+    )
+    out = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        try:
+            d["meta"] = json.loads(d.get("meta") or "{}")
+        except ValueError:
+            d["meta"] = {}
+        d["created_at"] = iso(d["created_at"])
+        out.append(d)
+    return out
+
+
+async def history_for_model(chat_id: str, max_messages: int) -> list[dict]:
+    msgs = await list_messages(chat_id)
+    trimmed = msgs[-max_messages:] if len(msgs) > max_messages else msgs
+    return [{"role": m["role"], "content": m["content"]} for m in trimmed
+            if m["role"] in ("user", "assistant") and m["content"]]
+
+
+async def delete_messages_from(chat_id: str, message_id: str) -> int:
+    c = conn()
+    cur = await c.execute("SELECT seq FROM messages WHERE id=?", (message_id,))
+    row = await cur.fetchone()
+    if not row:
+        return 0
+    async with tx() as c2:
+        cur2 = await c2.execute("DELETE FROM messages WHERE chat_id=? AND seq>=?",
+                                (chat_id, int(row["seq"])))
+        return cur2.rowcount or 0
+
+
+# --------------------------------------------------------------------------
+# Лимиты
+# --------------------------------------------------------------------------
+
+def limits_for(user: dict) -> dict:
+    role = user.get("role") or "user"
+    if role == "superadmin":
+        return {"tier": "unlimited", "daily_soft": None, "daily_hard": None,
+                "bonus": int(user.get("bonus_tokens") or 0), "unlimited": True}
+    if role == "admin":
+        return {"tier": "admin", "daily_soft": config.ADMIN_PAID_TOKENS_PER_DAY,
+                "daily_hard": config.ADMIN_HARD_TOKENS_PER_DAY,
+                "bonus": int(user.get("bonus_tokens") or 0), "unlimited": False}
+    return {"tier": "free", "daily_soft": config.FREE_PAID_TOKENS_PER_DAY,
+            "daily_hard": config.FREE_PAID_TOKENS_PER_DAY,
+            "bonus": int(user.get("bonus_tokens") or 0), "unlimited": False}
+
+
+async def usage_today(tg_id: int, day: Optional[str] = None) -> dict:
+    day = day or today_str()
+    c = conn()
+    cur = await c.execute(
+        "SELECT * FROM usage WHERE user_id=? AND day=?", (tg_id, day))
+    rows = [dict(r) for r in await cur.fetchall()]
+    total_weighted = sum(float(r["weighted"] or 0) for r in rows)
+    total_in = sum(int(r["tokens_in"] or 0) for r in rows)
+    total_out = sum(int(r["tokens_out"] or 0) for r in rows)
+    by_model = []
+    for r in rows:
+        model = registry.MODELS.get(r["model_key"])
+        by_model.append({
+            "model_key": r["model_key"],
+            "label": model.label if model else r["model_key"],
+            "tokens_in": int(r["tokens_in"]),
+            "tokens_out": int(r["tokens_out"]),
+            "weighted": float(r["weighted"]),
+            "requests": int(r["requests"]),
+        })
+    by_model.sort(key=lambda x: -x["weighted"])
+    return {"day": day, "weighted": total_weighted, "tokens_in": total_in,
+            "tokens_out": total_out, "by_model": by_model}
+
+
+async def record_usage(tg_id: int, model_key: str, tokens_in: int, tokens_out: int) -> dict:
+    model = registry.get_model(model_key)
+    weighted = 0.0 if model.free else (tokens_in + tokens_out) * float(model.multiplier)
+    day = today_str()
+    async with tx() as c:
+        await c.execute(
+            """INSERT INTO usage (user_id, day, model_key, tokens_in, tokens_out, weighted, requests)
+               VALUES (?,?,?,?,?,?,1)
+               ON CONFLICT(user_id, day, model_key) DO UPDATE SET
+                 tokens_in=usage.tokens_in+excluded.tokens_in,
+                 tokens_out=usage.tokens_out+excluded.tokens_out,
+                 weighted=usage.weighted+excluded.weighted,
+                 requests=usage.requests+1""",
+            (tg_id, day, model_key, int(tokens_in), int(tokens_out), weighted),
+        )
+    return {"weighted": weighted, "day": day}
+
+
+async def limit_state(tg_id: int) -> dict:
+    user = await ensure_user(tg_id)
+    lim = limits_for(user)
+    used = await usage_today(tg_id)
+    spent = used["weighted"]
+    budget = lim["daily_hard"]
+    bonus = lim["bonus"]
+    if lim["unlimited"]:
+        remaining = None
+        pct = 0.0
+    else:
+        remaining = max(0.0, float(budget) + bonus - spent)
+        pct = 0.0 if not (budget + bonus) else min(100.0, spent / (budget + bonus) * 100)
+    soft = lim["daily_soft"]
+    warn = bool(soft is not None and not lim["unlimited"]
+                and spent >= soft and lim["tier"] == "admin")
+    exhausted = bool(not lim["unlimited"] and remaining is not None and remaining <= 0)
+    return {
+        "tier": lim["tier"],
+        "unlimited": lim["unlimited"],
+        "daily_soft": soft,
+        "daily_hard": budget,
+        "bonus": bonus,
+        "used": spent,
+        "remaining": remaining,
+        "percent": pct,
+        "warn": warn,
+        "exhausted": exhausted,
+        "tokens_in": used["tokens_in"],
+        "tokens_out": used["tokens_out"],
+        "by_model": used["by_model"],
+        "day": used["day"],
+    }
+
+
+async def can_spend(tg_id: int, model_key: str, estimate: int = 0) -> tuple[bool, str]:
+    model = registry.get_model(model_key)
+    if model.free:
+        return True, ""
+    state = await limit_state(tg_id)
+    if state["unlimited"] or state["remaining"] is None:
+        return True, ""
+    if state["remaining"] <= 0:
+        return False, "Дневной лимит исчерпан. Бесплатная модель доступна без ограничений."
+    if estimate and estimate > state["remaining"]:
+        return False, f"Не хватает лимита: нужно ~{estimate}, осталось {int(state['remaining'])}."
+    return True, ""
+
+
+async def usage_history(tg_id: int, days: int = 14) -> list[dict]:
+    c = conn()
+    tz = timezone(timedelta(hours=config.LIMIT_TZ_OFFSET_HOURS))
+    out = []
+    for i in range(days - 1, -1, -1):
+        day = (datetime.now(tz) - timedelta(days=i)).strftime("%Y-%m-%d")
+        cur = await c.execute(
+            "SELECT COALESCE(SUM(weighted),0) AS w, COALESCE(SUM(tokens_in),0) AS ti, "
+            "COALESCE(SUM(tokens_out),0) AS to_, COALESCE(SUM(requests),0) AS r "
+            "FROM usage WHERE user_id=? AND day=?", (tg_id, day))
+        row = await cur.fetchone()
+        out.append({"day": day, "weighted": float(row["w"]), "tokens_in": int(row["ti"]),
+                    "tokens_out": int(row["to_"]), "requests": int(row["r"])})
+    return out
+
+
+# --------------------------------------------------------------------------
+# Файлы
+# --------------------------------------------------------------------------
+
+async def add_file(tg_id: int, name: str, path: str, size: int,
+                   mime: str, chat_id: Optional[str] = None) -> dict:
+    fid = uuid.uuid4().hex
+    async with tx() as c:
+        await c.execute(
+            """INSERT INTO files (id, user_id, chat_id, name, path, size, mime, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (fid, tg_id, chat_id, name, path, size, mime, now()),
+        )
+    return {"id": fid, "name": name, "size": size, "mime": mime,
+            "chat_id": chat_id, "path": path}
+
+
+async def list_files(tg_id: int, chat_id: Optional[str] = None) -> list[dict]:
+    c = conn()
+    if chat_id:
+        cur = await c.execute(
+            "SELECT * FROM files WHERE user_id=? AND chat_id=? ORDER BY created_at DESC",
+            (tg_id, chat_id))
+    else:
+        cur = await c.execute(
+            "SELECT * FROM files WHERE user_id=? ORDER BY created_at DESC LIMIT 500", (tg_id,))
+    out = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        d["created_at"] = iso(d["created_at"])
+        out.append(d)
+    return out
+
+
+async def get_file(fid: str, tg_id: int) -> Optional[dict]:
+    c = conn()
+    cur = await c.execute("SELECT * FROM files WHERE id=? AND user_id=?", (fid, tg_id))
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def delete_file(fid: str, tg_id: int) -> Optional[dict]:
+    row = await get_file(fid, tg_id)
+    if not row:
+        return None
+    async with tx() as c:
+        await c.execute("DELETE FROM files WHERE id=? AND user_id=?", (fid, tg_id))
+    return row
+
+
+async def files_usage(tg_id: int) -> tuple[int, int]:
+    c = conn()
+    cur = await c.execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS s FROM files WHERE user_id=?", (tg_id,))
+    row = await cur.fetchone()
+    return int(row["n"]), int(row["s"])
+
+
+# --------------------------------------------------------------------------
+# Авторизация через бота
+# --------------------------------------------------------------------------
+
+def _code() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+async def create_login_code(tg_id: Optional[int] = None) -> str:
+    """Код создаёт приложение (без владельца) или бот (с владельцем)."""
+    code = _code()
+    async with tx() as c:
+        await c.execute("DELETE FROM login_codes WHERE created_at<?", (now() - 86400,))
+        if tg_id:
+            await c.execute("DELETE FROM login_codes WHERE user_id=?", (tg_id,))
+        await c.execute("INSERT INTO login_codes (code, user_id, created_at) VALUES (?,?,?)",
+                        (code, tg_id, now()))
+    return code
+
+
+async def bind_login_code(code: str, tg_id: int) -> bool:
+    """Бот подтверждает код: привязывает его к юзеру и заводит аккаунт."""
+    code = "".join(ch for ch in (code or "") if ch.isdigit())
+    if len(code) != 6:
+        return False
+    c = conn()
+    cur = await c.execute("SELECT * FROM login_codes WHERE code=?", (code,))
+    row = await cur.fetchone()
+    if not row or row["used_at"]:
+        return False
+    if now() - float(row["created_at"]) > 1800:
+        return False
+    await ensure_user(tg_id)
+    async with tx() as c2:
+        await c2.execute("UPDATE login_codes SET user_id=? WHERE code=?", (tg_id, code))
+    return True
+
+
+async def redeem_login_code(code: str, device_name: str = "Android") -> Optional[dict]:
+    code = "".join(ch for ch in (code or "") if ch.isdigit())
+    if len(code) != 6:
+        return None
+    c = conn()
+    cur = await c.execute("SELECT * FROM login_codes WHERE code=?", (code,))
+    row = await cur.fetchone()
+    if not row or row["used_at"] or not row["user_id"]:
+        return None
+    if now() - float(row["created_at"]) > 1800:
+        return None
+    tg_id = int(row["user_id"])
+    user = await ensure_user(tg_id)
+    if user.get("banned"):
+        return None
+    did = uuid.uuid4().hex
+    ts = now()
+    async with tx() as c2:
+        await c2.execute("UPDATE login_codes SET used_at=? WHERE code=?", (ts, code))
+        await c2.execute(
+            "INSERT INTO devices (id, user_id, name, created_at, last_seen) VALUES (?,?,?,?,?)",
+            (did, tg_id, device_name[:60], ts, ts),
+        )
+    return {"device_id": did, "user": user}
+
+
+async def get_device(device_id: str) -> Optional[dict]:
+    c = conn()
+    cur = await c.execute("SELECT * FROM devices WHERE id=? AND revoked=0", (device_id,))
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def touch_device(device_id: str) -> None:
+    async with tx() as c:
+        await c.execute("UPDATE devices SET last_seen=? WHERE id=?", (now(), device_id))
+
+
+async def list_devices(tg_id: int) -> list[dict]:
+    c = conn()
+    cur = await c.execute(
+        "SELECT * FROM devices WHERE user_id=? AND revoked=0 ORDER BY last_seen DESC", (tg_id,))
+    out = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        d["created_at"] = iso(d["created_at"])
+        d["last_seen"] = iso(d["last_seen"])
+        out.append(d)
+    return out
+
+
+async def revoke_device(tg_id: int, device_id: str) -> None:
+    async with tx() as c:
+        await c.execute("UPDATE devices SET revoked=1 WHERE id=? AND user_id=?",
+                        (device_id, tg_id))
+
+
+# --------------------------------------------------------------------------
+# Аудит и статистика
+# --------------------------------------------------------------------------
+
+async def audit(actor: Optional[int], action: str, target: Optional[int] = None,
+                data: Optional[dict] = None) -> None:
+    async with tx() as c:
+        await c.execute(
+            "INSERT INTO audit (id, actor, action, target, data, created_at) VALUES (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, actor, action, target,
+             json.dumps(data or {}, ensure_ascii=False), now()),
+        )
+
+
+async def audit_log(limit: int = 100) -> list[dict]:
+    c = conn()
+    cur = await c.execute("SELECT * FROM audit ORDER BY created_at DESC LIMIT ?", (limit,))
+    out = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        try:
+            d["data"] = json.loads(d.get("data") or "{}")
+        except ValueError:
+            d["data"] = {}
+        d["created_at"] = iso(d["created_at"])
+        out.append(d)
+    return out
+
+
+async def global_stats() -> dict:
+    c = conn()
+    async def one(sql: str, args: Iterable = ()) -> Any:
+        cur = await c.execute(sql, tuple(args))
+        row = await cur.fetchone()
+        return row[0] if row else 0
+    users_count = await one("SELECT COUNT(*) FROM users")
+    chats_count = await one("SELECT COUNT(*) FROM chats")
+    msgs_count = await one("SELECT COUNT(*) FROM messages")
+    files_count = await one("SELECT COUNT(*) FROM files")
+    files_size = await one("SELECT COALESCE(SUM(size),0) FROM files")
+    day = today_str()
+    today_weighted = await one("SELECT COALESCE(SUM(weighted),0) FROM usage WHERE day=?", (day,))
+    today_requests = await one("SELECT COALESCE(SUM(requests),0) FROM usage WHERE day=?", (day,))
+    banned = await one("SELECT COUNT(*) FROM users WHERE banned=1")
+    admins = await one("SELECT COUNT(*) FROM users WHERE role IN ('admin','superadmin')")
+    cur = await c.execute(
+        """SELECT model_key, SUM(tokens_in) ti, SUM(tokens_out) to_, SUM(weighted) w, SUM(requests) r
+           FROM usage WHERE day=? GROUP BY model_key ORDER BY w DESC""", (day,))
+    by_model = [dict(r) for r in await cur.fetchall()]
+    return {
+        "users": users_count, "chats": chats_count, "messages": msgs_count,
+        "files": files_count, "files_bytes": files_size, "banned": banned, "admins": admins,
+        "today_weighted": float(today_weighted), "today_requests": int(today_requests),
+        "by_model_today": by_model, "day": day,
+    }

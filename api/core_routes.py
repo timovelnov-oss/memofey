@@ -1,0 +1,99 @@
+"""Модели, настройки, лимиты, статистика."""
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException
+
+from core import auth, config, llm, registry, store, workspace
+from .schemas import SettingsPatch
+
+router = APIRouter(prefix="/api", tags=["core"])
+
+
+@router.get("/models")
+async def models(user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    state = await store.limit_state(uid)
+    catalog = []
+    for item in registry.public_catalog():
+        entry = dict(item)
+        if item["free"]:
+            entry["access"] = "ok"
+        elif state["unlimited"]:
+            entry["access"] = "unlimited"
+        elif state["remaining"] and state["remaining"] > 0:
+            entry["access"] = "ok"
+        else:
+            entry["access"] = "limit"
+        catalog.append(entry)
+    return {
+        "models": catalog,
+        "providers": {k: {"label": v.label, "available": v.available, "env": v.env_name}
+                      for k, v in registry.PROVIDERS.items()},
+        "default": registry.DEFAULT_MODEL,
+        "selected": (await store.get_settings(uid)).get("model"),
+        "limits": state,
+        "search_available": bool(config.TAVILY_API_KEY),
+    }
+
+
+@router.get("/settings")
+async def get_settings(user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    settings = await store.get_settings(uid)
+    model = registry.get_model(settings.get("model"))
+    return {
+        "settings": settings,
+        "model": model.as_public(),
+        "limits": await store.limit_state(uid),
+        "search_available": bool(config.TAVILY_API_KEY),
+        "hints": {
+            "max_tokens_limit": 65536,
+            "workspace_quota_mb": config.WORKSPACE_QUOTA_BYTES // 1024 // 1024,
+        },
+    }
+
+
+@router.patch("/settings")
+async def patch_settings(payload: SettingsPatch,
+                         user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    patch = {k: v for k, v in payload.model_dump(exclude_none=True).items()}
+    role = user.get("role")
+    if "search" in patch and patch["search"] and not config.TAVILY_API_KEY:
+        raise HTTPException(400, "Поиск недоступен: не задан TAVILY_API_KEY")
+    if "model" in patch:
+        model = registry.get_model(patch["model"])
+        if model.key not in registry.MODELS:
+            raise HTTPException(400, "Неизвестная модель")
+        if not model.free and role == "user":
+            state = await store.limit_state(uid)
+            if state["exhausted"]:
+                raise HTTPException(402, "Лимит на сегодня исчерпан")
+    settings = await store.update_settings(uid, patch)
+    return {"settings": settings, "limits": await store.limit_state(uid)}
+
+
+@router.get("/limits")
+async def limits(user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    ws_count, ws_bytes = workspace.stats(uid)
+    return {
+        "limits": await store.limit_state(uid),
+        "history": await store.usage_history(uid, 14),
+        "files": [ws_count, ws_bytes],
+    }
+
+
+@router.get("/health")
+async def health() -> dict:
+    return {"ok": True, "beta": config.BETA_MODE, "version": config.APK_VERSION}
+
+
+@router.get("/diagnostics")
+async def diagnostics(user: dict = Depends(auth.current_user)) -> dict:
+    return {
+        "providers": await llm.probe_models(),
+        "config_problems": config.validate(),
+        "supabase": config.SUPABASE_ENABLED,
+        "beta": config.BETA_MODE,
+    }

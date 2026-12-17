@@ -1,0 +1,159 @@
+"""Чаты и сообщения: список, создание, история, стрим ответа."""
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+
+from core import agent, auth, config, registry, store, workspace
+from .schemas import ChatCreateIn, ChatPatchIn, SendIn
+
+router = APIRouter(prefix="/api/chats", tags=["chats"])
+
+
+@router.get("")
+async def list_chats(user: dict = Depends(auth.current_user)) -> dict:
+    return {"chats": await store.list_chats(int(user["id"]))}
+
+
+@router.post("")
+async def create_chat(payload: ChatCreateIn | None = None,
+                      user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    title = (payload.title if payload else None) or "Новый чат"
+    chat = await store.create_chat(uid, title, "app")
+    await store.audit(uid, "chat_create", uid, {"chat": chat["id"]})
+    return {"chat": chat}
+
+
+@router.get("/{chat_id}")
+async def get_chat(chat_id: str, user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    chat = await store.get_chat(chat_id)
+    if not chat or int(chat["user_id"]) != uid:
+        raise HTTPException(404, "Чат не найден")
+    msgs = await store.list_messages(chat_id)
+    files = await store.list_files(uid, chat_id)
+    return {"chat": chat, "messages": msgs, "files": files}
+
+
+@router.patch("/{chat_id}")
+async def patch_chat(chat_id: str, payload: ChatPatchIn,
+                     user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    chat = await store.get_chat(chat_id)
+    if not chat or int(chat["user_id"]) != uid:
+        raise HTTPException(404, "Чат не найден")
+    if payload.title is not None:
+        await store.rename_chat(chat_id, uid, payload.title)
+    if payload.pinned is not None:
+        await store.set_pinned(chat_id, uid, payload.pinned)
+    return {"chat": await store.get_chat(chat_id)}
+
+
+@router.delete("/{chat_id}")
+async def delete_chat(chat_id: str, user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    chat = await store.get_chat(chat_id)
+    if not chat or int(chat["user_id"]) != uid:
+        raise HTTPException(404, "Чат не найден")
+    await store.delete_chat(chat_id, uid)
+    return {"ok": True}
+
+
+@router.delete("/{chat_id}/messages/{message_id}")
+async def delete_from(chat_id: str, message_id: str,
+                      user: dict = Depends(auth.current_user)) -> dict:
+    uid = int(user["id"])
+    chat = await store.get_chat(chat_id)
+    if not chat or int(chat["user_id"]) != uid:
+        raise HTTPException(404, "Чат не найден")
+    removed = await store.delete_messages_from(chat_id, message_id)
+    return {"removed": removed}
+
+
+@router.post("/{chat_id}/send")
+async def send(chat_id: str, payload: SendIn,
+               user: dict = Depends(auth.current_user)) -> StreamingResponse:
+    uid = int(user["id"])
+    chat = await store.get_chat(chat_id)
+    if not chat or int(chat["user_id"]) != uid:
+        raise HTTPException(404, "Чат не найден")
+
+    settings = await store.get_settings(uid)
+    if payload.model:
+        model = registry.get_model(payload.model)
+        if model.key not in registry.MODELS:
+            raise HTTPException(400, "Неизвестная модель")
+        settings = await store.update_settings(uid, {"model": model.key})
+
+    attachments: list[dict] = []
+    for fid in payload.file_ids:
+        row = await store.get_file(fid, uid)
+        if not row:
+            continue
+        if (row.get("mime") or "").startswith("image/"):
+            try:
+                import base64
+                data = workspace.read_bytes(uid, row["path"])
+                attachments.append({"name": row["name"], "path": row["path"],
+                                    "mime": row["mime"],
+                                    "image_b64": base64.b64encode(data).decode("ascii")})
+                continue
+            except workspace.WorkspaceError:
+                pass
+        attachments.append({"name": row["name"], "path": row["path"], "mime": row["mime"]})
+    for rel in payload.attachment_paths:
+        try:
+            data = workspace.read_bytes(uid, rel)
+        except workspace.WorkspaceError:
+            continue
+        item = {"name": rel.rsplit("/", 1)[-1], "path": rel,
+                "mime": workspace.guess_mime(rel)}
+        if workspace.is_text_ext(rel) and len(data) < 100_000:
+            item["text"] = data.decode("utf-8", "replace")[:24_000]
+        attachments.append(item)
+
+    if attachments:
+        parts = []
+        for item in attachments:
+            if item.get("text"):
+                parts.append(f"[ФАЙЛ {item['name']}]\n{item['text']}\n[КОНЕЦ ФАЙЛА {item['name']}]")
+        if parts and payload.text:
+            payload.text = payload.text + "\n\n" + "\n\n".join(parts)
+        elif parts:
+            payload.text = "\n\n".join(parts)
+
+    if not payload.text.strip() and not attachments:
+        raise HTTPException(400, "Пустое сообщение")
+
+    if chat["title"] in ("Новый чат", "") or int(chat.get("msg_count") or 0) == 0:
+        title = await agent.suggest_title(uid, payload.text or "Файлы")
+        if title and title != chat["title"]:
+            await store.rename_chat(chat_id, uid, title)
+
+    async def event_stream():
+        yield _sse({"type": "start", "chat_id": chat_id})
+        try:
+            async for event in agent.stream_answer(uid, chat_id, payload.text.strip(),
+                                                   attachments, source="app"):
+                yield _sse(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            yield _sse({"type": "error", "message": f"Сбой: {str(exc)[:200]}"})
+        yield _sse({"type": "end"})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                 "Connection": "keep-alive"},
+    )
+
+
+def _sse(data: dict) -> str:
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
