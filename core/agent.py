@@ -534,7 +534,10 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
         if not final_text.strip():
             final_text = "Готово."
 
-        await store.record_usage(user_id, model.key, totals_in, totals_out)
+        _chat_row = await store.get_chat(chat_id) or {}
+        await store.record_usage(user_id, model.key, totals_in, totals_out,
+                                 chat_id=chat_id,
+                                 chat_title=_chat_row.get("title"))
         elapsed_ms = int((time.monotonic() - started) * 1000)
         cost = prices.cost_rub(model, totals_in, totals_out)
         meta = {

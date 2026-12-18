@@ -57,6 +57,19 @@ async def me(user: dict = Depends(auth.current_user)) -> dict:
     }
 
 
+@router.post("/consent")
+async def consent(payload: dict, user: dict = Depends(auth.current_user)) -> dict:
+    """Подтверждение возраста и политики при первом входе."""
+    if payload.get("age_confirmed") is not True:
+        raise HTTPException(400, "Нужно подтвердить возраст")
+    if payload.get("policy_accepted") is not True:
+        raise HTTPException(400, "Нужно принять политику конфиденциальности")
+    updated = await store.confirm_consent(int(user["id"]))
+    await store.audit(int(user["id"]), "consent", int(user["id"]),
+                      {"version": payload.get("version") or 1})
+    return {"user": auth.public_user(updated)}
+
+
 @router.post("/logout")
 async def logout(device_id: Optional[str] = None,
                  user: dict = Depends(auth.current_user)) -> dict:

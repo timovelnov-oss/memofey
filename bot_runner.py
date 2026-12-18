@@ -271,6 +271,16 @@ async def stop(app: Application) -> None:
         _app = None
 
 
+async def notify_owner(text: str) -> None:
+    """Сообщение владельцу в Telegram (поддержка, служебные уведомления)."""
+    if not _app or not config.SUPER_ADMIN_ID:
+        return
+    try:
+        await _app.bot.send_message(config.SUPER_ADMIN_ID, text[:4000])
+    except Exception as exc:  # noqa: BLE001
+        log.info("notify_owner: %s", exc)
+
+
 async def broadcast_message(text: str) -> dict:
     if not _app:
         return {"sent": 0, "failed": 0, "error": "бот не запущен"}

@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS users (
     banned        INTEGER NOT NULL DEFAULT 0,
     ban_reason    TEXT,
     bonus_tokens  INTEGER NOT NULL DEFAULT 0,
+    age_confirmed INTEGER NOT NULL DEFAULT 0,
+    consent_at    REAL,
     created_at    REAL NOT NULL,
     last_seen     REAL NOT NULL
 );
@@ -81,6 +83,31 @@ CREATE TABLE IF NOT EXISTS provider_balance (
     note       TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id         TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL,
+    chat_id    TEXT,
+    chat_title TEXT,
+    model_key  TEXT NOT NULL,
+    provider   TEXT NOT NULL DEFAULT '',
+    tokens_in  INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    cost_rub   REAL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_events_time ON usage_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_events_user ON usage_events(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS support_messages (
+    id         TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL,
+    from_admin INTEGER NOT NULL DEFAULT 0,
+    text       TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    read_at    REAL
+);
+CREATE INDEX IF NOT EXISTS idx_support_user ON support_messages(user_id, created_at);
 
 CREATE TABLE IF NOT EXISTS files (
     id         TEXT PRIMARY KEY,
@@ -174,7 +201,29 @@ async def init(db_path: Optional[str] = None) -> None:
     _conn = await aiosqlite.connect(path)
     _conn.row_factory = aiosqlite.Row
     await _conn.executescript(SCHEMA)
+    await _migrate()
     await _conn.commit()
+
+
+async def _migrate() -> None:
+    """Догоняем схему для баз, созданных прошлыми версиями.
+
+    ALTER TABLE ... ADD COLUMN в SQLite не умеет IF NOT EXISTS, поэтому
+    пробуем и молча пропускаем ошибку «колонка уже есть».
+
+    Согласие спрашиваем у всех, кому оно ещё не записано, — включая
+    аккаунты, созданные до обновления: политика новая, и молча считать
+    её принятой нельзя.
+    """
+    assert _conn is not None
+    for sql in (
+        "ALTER TABLE users ADD COLUMN age_confirmed INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN consent_at REAL",
+    ):
+        try:
+            await _conn.execute(sql)
+        except Exception:  # noqa: BLE001 — колонка уже есть
+            pass
 
 
 async def close() -> None:
@@ -523,10 +572,13 @@ async def usage_today(tg_id: int, day: Optional[str] = None) -> dict:
             "tokens_out": total_out, "by_model": by_model}
 
 
-async def record_usage(tg_id: int, model_key: str, tokens_in: int, tokens_out: int) -> dict:
+async def record_usage(tg_id: int, model_key: str, tokens_in: int, tokens_out: int,
+                       chat_id: Optional[str] = None,
+                       chat_title: Optional[str] = None) -> dict:
     model = registry.get_model(model_key)
     weighted = 0.0 if model.free else (tokens_in + tokens_out) * float(model.multiplier)
     day = today_str()
+    cost = prices.cost_rub(model, int(tokens_in), int(tokens_out))
     async with tx() as c:
         await c.execute(
             """INSERT INTO usage (user_id, day, model_key, tokens_in, tokens_out, weighted, requests)
@@ -538,7 +590,162 @@ async def record_usage(tg_id: int, model_key: str, tokens_in: int, tokens_out: i
                  requests=usage.requests+1""",
             (tg_id, day, model_key, int(tokens_in), int(tokens_out), weighted),
         )
-    return {"weighted": weighted, "day": day}
+        # Журнал запросов: «кто, когда, какая модель, сколько токенов и рублей».
+        # Из него админка строит подробную статистику по времени.
+        await c.execute(
+            """INSERT INTO usage_events (id, user_id, chat_id, chat_title, model_key,
+                                         provider, tokens_in, tokens_out, cost_rub, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (uuid.uuid4().hex, tg_id, chat_id, (chat_title or "")[:120] or None,
+             model_key, model.provider, int(tokens_in), int(tokens_out), cost, now()),
+        )
+    return {"weighted": weighted, "day": day, "cost_rub": cost}
+
+
+async def admin_usage_events(days: int = 7, limit: int = 300,
+                             user_id: Optional[int] = None) -> list[dict]:
+    """Последние запросы: кто, когда, какая модель, токены и цена."""
+    c = conn()
+    since = now() - max(1, int(days)) * 86400 if days > 0 else 0
+    sql = ("SELECT e.*, u.username, u.first_name FROM usage_events e "
+           "LEFT JOIN users u ON u.id = e.user_id WHERE e.created_at >= ?")
+    args: list = [since]
+    if user_id:
+        sql += " AND e.user_id = ?"
+        args.append(int(user_id))
+    sql += " ORDER BY e.created_at DESC LIMIT ?"
+    args.append(max(1, min(int(limit), 2000)))
+    cur = await c.execute(sql, tuple(args))
+    out = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        d["created_at"] = iso(float(d["created_at"]))
+        d["model_label"] = registry.get_model(d.get("model_key")).label
+        out.append(d)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Техподдержка: переписка пользователя с админом
+# --------------------------------------------------------------------------
+
+async def add_support_message(tg_id: int, text: str, from_admin: bool = False,
+                              read_at: Optional[float] = None) -> dict:
+    """Новое сообщение в поддержку.
+
+    read_at — момент, когда его прочитала *другая* сторона: NULL значит
+    «ещё не прочитано». Поэтому сообщение пользователя админ видит
+    непрочитанным, а ответ админа — непрочитанным у пользователя.
+    """
+    mid = uuid.uuid4().hex
+    ts = now()
+    async with tx() as c:
+        await c.execute(
+            """INSERT INTO support_messages (id, user_id, from_admin, text, created_at, read_at)
+               VALUES (?,?,?,?,?,?)""",
+            (mid, tg_id, 1 if from_admin else 0, text[:8000], ts, read_at),
+        )
+    return {"id": mid, "user_id": tg_id, "from_admin": from_admin,
+            "text": text[:8000], "created_at": iso(ts)}
+
+
+async def support_thread(tg_id: int, limit: int = 200) -> list[dict]:
+    c = conn()
+    cur = await c.execute(
+        "SELECT * FROM support_messages WHERE user_id=? ORDER BY created_at LIMIT ?",
+        (tg_id, limit))
+    out = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        d["from_admin"] = bool(d["from_admin"])
+        d["created_at"] = iso(float(d["created_at"]))
+        out.append(d)
+    return out
+
+
+async def support_threads(query: str = "", limit: int = 100) -> list[dict]:
+    """Список обращений: последнее сообщение и непрочитанные для админа."""
+    c = conn()
+    q = f"%{query.strip()}%" if query.strip() else None
+    if q:
+        cur = await c.execute(
+            """SELECT s.user_id, MAX(s.created_at) last_at,
+                      SUM(CASE WHEN s.from_admin=0 THEN 1 ELSE 0 END) total,
+                      SUM(CASE WHEN s.from_admin=0 AND s.read_at IS NULL THEN 1 ELSE 0 END) unread
+               FROM support_messages s
+               LEFT JOIN users u ON u.id=s.user_id
+               WHERE COALESCE(u.username,'') LIKE ? OR COALESCE(u.first_name,'') LIKE ?
+                  OR CAST(s.user_id AS TEXT) LIKE ?
+               GROUP BY s.user_id ORDER BY last_at DESC LIMIT ?""",
+            (q, q, q, limit))
+    else:
+        cur = await c.execute(
+            """SELECT user_id, MAX(created_at) last_at,
+                      SUM(CASE WHEN from_admin=0 THEN 1 ELSE 0 END) total,
+                      SUM(CASE WHEN from_admin=0 AND read_at IS NULL THEN 1 ELSE 0 END) unread
+               FROM support_messages GROUP BY user_id ORDER BY last_at DESC LIMIT ?""",
+            (limit,))
+    rows = [dict(r) for r in await cur.fetchall()]
+    for d in rows:
+        uid = int(d["user_id"])
+        user = await get_user(uid) or {}
+        d["username"] = user.get("username")
+        d["first_name"] = user.get("first_name")
+        d["last_at"] = iso(float(d["last_at"]))
+        d["unread"] = int(d["unread"] or 0)
+        cur = await c.execute(
+            "SELECT text, from_admin FROM support_messages WHERE user_id=? "
+            "ORDER BY created_at DESC LIMIT 1", (uid,))
+        last = await cur.fetchone()
+        if last:
+            d["last_text"] = str(last["text"])[:120]
+            d["last_from_admin"] = bool(last["from_admin"])
+    return rows
+
+
+async def mark_support_read(tg_id: Optional[int] = None,
+                            as_admin: bool = True) -> int:
+    """Отмечает прочитанные сообщения с одной из сторон.
+
+    read_at у сообщения — это «когда его прочитал получатель». Значит,
+    админ читает сообщения пользователя (from_admin=0), а пользователь —
+    ответы админа (from_admin=1). Раньше помечались оба направления сразу,
+    и счётчик непрочитанных всегда был нулевым.
+    """
+    c = conn()
+    target = 0 if as_admin else 1
+    if tg_id is None:
+        cur = await c.execute(
+            "UPDATE support_messages SET read_at=? WHERE from_admin=? AND read_at IS NULL",
+            (now(), target))
+    else:
+        cur = await c.execute(
+            "UPDATE support_messages SET read_at=? WHERE user_id=? AND from_admin=? "
+            "AND read_at IS NULL",
+            (now(), tg_id, target))
+    await c.commit()
+    return cur.rowcount or 0
+
+
+async def support_unread(tg_id: int) -> dict:
+    """Сколько непрочитанных с каждой стороны — для бейджа в приложении."""
+    c = conn()
+    cur = await c.execute(
+        "SELECT SUM(CASE WHEN from_admin=0 AND read_at IS NULL THEN 1 ELSE 0 END) for_admin, "
+        "SUM(CASE WHEN from_admin=1 AND read_at IS NULL THEN 1 ELSE 0 END) for_user "
+        "FROM support_messages WHERE user_id=?", (tg_id,))
+    row = await cur.fetchone()
+    return {"for_admin": int((row and row["for_admin"]) or 0),
+            "for_user": int((row and row["for_user"]) or 0)}
+
+
+async def confirm_consent(tg_id: int) -> dict:
+    """Галочка «мне есть 14 лет» + принятие политики."""
+    async with tx() as c:
+        await c.execute(
+            "UPDATE users SET age_confirmed=1, consent_at=? WHERE id=?",
+            (now(), tg_id))
+    return await get_user(tg_id) or {}
 
 
 async def limit_state(tg_id: int) -> dict:
@@ -648,6 +855,7 @@ async def admin_usage(days: int = 7) -> dict:
         key = str(r["model_key"])
         model = registry.get_model(key)
         cost = prices.cost_rub(model, int(r["ti"]), int(r["to_"])) or 0.0
+        priced = bool(prices.prices_for(model)[2])
 
         info = users.get(uid) or {}
         u = by_user.setdefault(uid, {
@@ -657,36 +865,43 @@ async def admin_usage(days: int = 7) -> dict:
             "role": info.get("role") or "user",
             "tokens_in": 0, "tokens_out": 0, "weighted": 0.0,
             "requests": 0, "cost_rub": 0.0, "models": {},
+            "has_price": False,
         })
         u["tokens_in"] += int(r["ti"])
         u["tokens_out"] += int(r["to_"])
         u["weighted"] += float(r["w"])
         u["requests"] += int(r["r"])
         u["cost_rub"] += cost
+        u["has_price"] = bool(u["has_price"]) or priced
         u["models"][key] = {
             "tokens_in": int(r["ti"]), "tokens_out": int(r["to_"]),
             "requests": int(r["r"]), "cost_rub": round(cost, 4),
+            "has_price": priced,
         }
 
         m = by_model.setdefault(key, {
             "model": key, "label": model.label, "provider": model.provider,
             "tokens_in": 0, "tokens_out": 0, "requests": 0,
             "weighted": 0.0, "cost_rub": 0.0, "free": model.free,
+            "has_price": priced,
         })
         m["tokens_in"] += int(r["ti"])
         m["tokens_out"] += int(r["to_"])
         m["requests"] += int(r["r"])
         m["weighted"] += float(r["w"])
         m["cost_rub"] += cost
+        m["has_price"] = bool(m["has_price"]) or priced
 
         p = by_provider.setdefault(model.provider, {
             "provider": model.provider, "label": registry.PROVIDERS[model.provider].label,
             "tokens_in": 0, "tokens_out": 0, "requests": 0, "cost_rub": 0.0,
+            "has_price": priced,
         })
         p["tokens_in"] += int(r["ti"])
         p["tokens_out"] += int(r["to_"])
         p["requests"] += int(r["r"])
         p["cost_rub"] += cost
+        p["has_price"] = bool(p["has_price"]) or priced
 
     for bucket in list(by_user.values()) + list(by_model.values()) + list(by_provider.values()):
         bucket["cost_rub"] = round(float(bucket["cost_rub"]), 4)
@@ -715,6 +930,9 @@ async def admin_usage(days: int = 7) -> dict:
             "tokens_in": sum(int(x["tokens_in"]) for x in by_model.values()),
             "tokens_out": sum(int(x["tokens_out"]) for x in by_model.values()),
             "requests": sum(int(x["requests"]) for x in by_model.values()),
+            # Токены моделей без цены: их нельзя перевести в рубли, но считать нужно.
+            "unpriced_tokens": sum(int(x["tokens_in"]) + int(x["tokens_out"])
+                                   for x in by_model.values() if not x.get("has_price")),
         },
     }
 

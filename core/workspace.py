@@ -280,6 +280,24 @@ def guess_mime(name: str) -> str:
     return mimetypes.guess_type(name)[0] or "application/octet-stream"
 
 
+def unique_name(user_id: int, folder: str, name: str) -> str:
+    """Свободное имя в папке: «отчёт.pdf» → «отчёт (2).pdf».
+
+    Раньше повторная загрузка файла с тем же именем молча затирала старый,
+    а в базе оставалось две записи на один путь — вторая ссылка ломалась.
+    """
+    base_dir = safe_path(user_id, folder)
+    stem, ext = os.path.splitext(name)
+    candidate = name
+    index = 2
+    while (base_dir / candidate).exists():
+        candidate = f"{stem} ({index}){ext}"
+        index += 1
+        if index > 500:
+            break
+    return candidate
+
+
 def is_text_ext(name: str) -> bool:
     ext = Path(name).suffix.lower()
     return ext in {

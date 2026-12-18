@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
@@ -36,7 +37,73 @@ async def usage(days: int = Query(7, ge=0, le=3650),
         }
         for key, prov in registry.PROVIDERS.items()
     }
+    # Сводка по провайдерам: у Octav считают токены, у Apilsin — рубли.
+    by_provider = {row["provider"]: row for row in data.get("providers", [])}
+    data["highlights"] = {
+        "octav_tokens": int((by_provider.get("octav") or {}).get("tokens_in", 0)
+                            + (by_provider.get("octav") or {}).get("tokens_out", 0)),
+        "octav_requests": int((by_provider.get("octav") or {}).get("requests", 0)),
+        "apilsin_rub": float((by_provider.get("apilsin") or {}).get("cost_rub", 0) or 0),
+        "apilsin_tokens": int((by_provider.get("apilsin") or {}).get("tokens_in", 0)
+                              + (by_provider.get("apilsin") or {}).get("tokens_out", 0)),
+        "groq_tokens": int((by_provider.get("groq") or {}).get("tokens_in", 0)
+                           + (by_provider.get("groq") or {}).get("tokens_out", 0)),
+    }
+    data["events"] = await store.admin_usage_events(days, 200)
+    data["support_unread"] = await _support_unread_total()
     return data
+
+
+async def _support_unread_total() -> int:
+    rows = await store.support_threads()
+    return sum(int(r.get("unread") or 0) for r in rows)
+
+
+@router.get("/events")
+async def events(days: int = Query(7, ge=0, le=3650),
+                 limit: int = Query(200, ge=1, le=2000),
+                 user_id: Optional[int] = None,
+                 actor: dict = Depends(auth.require_admin)) -> dict:
+    """Подробный журнал: кто, когда, какая модель, сколько токенов и рублей."""
+    return {"events": await store.admin_usage_events(days, limit, user_id)}
+
+
+@router.get("/support")
+async def support_list(query: str = "", actor: dict = Depends(auth.require_admin)) -> dict:
+    threads = await store.support_threads(query)
+    return {"threads": threads,
+            "unread": sum(int(t.get("unread") or 0) for t in threads)}
+
+
+@router.get("/support/{user_id}")
+async def support_thread(user_id: int,
+                         actor: dict = Depends(auth.require_admin)) -> dict:
+    row = await store.get_user(user_id)
+    if not row:
+        raise HTTPException(404, "Пользователь не найден")
+    return {"user": auth.public_user(row),
+            "messages": await _thread_and_mark(user_id)}
+
+
+async def _thread_and_mark(user_id: int) -> list[dict]:
+    """Открытие переписки админом = сообщения пользователя прочитаны."""
+    await store.mark_support_read(user_id, as_admin=True)
+    return await store.support_thread(user_id)
+
+
+@router.post("/support/{user_id}")
+async def support_reply(user_id: int, payload: dict,
+                        actor: dict = Depends(auth.require_admin)) -> dict:
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "Пустой ответ")
+    row = await store.get_user(user_id)
+    if not row:
+        raise HTTPException(404, "Пользователь не найден")
+    msg = await store.add_support_message(user_id, text, from_admin=True)
+    await store.mark_support_read(user_id, as_admin=True)
+    await store.audit(int(actor["id"]), "support_reply", user_id, {"len": len(text)})
+    return {"message": msg}
 
 
 @router.post("/usage/balance")

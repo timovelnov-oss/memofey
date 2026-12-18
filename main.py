@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core import config, store  # noqa: E402
-from api import admin, auth_routes, chats, core_routes, files  # noqa: E402
+from api import admin, auth_routes, chats, core_routes, files, support  # noqa: E402
 
 # Бот и приложение должны смотреть в одну папку данных (контекст бота + база).
 os.environ.setdefault("MEMOFEY_DIR", str(config.DATA_DIR))
@@ -78,6 +78,7 @@ app.include_router(auth_routes.router)
 app.include_router(chats.router)
 app.include_router(core_routes.router)
 app.include_router(files.router)
+app.include_router(support.router)
 app.include_router(admin.router)
 
 

@@ -109,5 +109,6 @@ def public_user(user: dict) -> dict:
         "banned": bool(user.get("banned")),
         "ban_reason": user.get("ban_reason"),
         "bonus_tokens": int(user.get("bonus_tokens") or 0),
+        "age_confirmed": bool(user.get("age_confirmed")),
         "created_at": store.iso(float(user["created_at"])) if user.get("created_at") else None,
     }
