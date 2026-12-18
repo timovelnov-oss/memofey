@@ -55,8 +55,19 @@ def safe_path(user_id: int, rel: str) -> Path:
     return target
 
 
-def quota_bytes(user_id: int) -> int:
-    return int(config.WORKSPACE_QUOTA_BYTES)
+def quota_bytes(user_id: int, quota_mb: Optional[int] = None) -> int:
+    """Квота рабочей папки: настройка пользователя в пределах серверного потолка."""
+    base = int(config.WORKSPACE_QUOTA_BYTES)
+    ceiling = max(base, int(getattr(config, "WORKSPACE_QUOTA_MAX_BYTES", base) or base))
+    if quota_mb is None:
+        return base
+    try:
+        want = int(quota_mb) * 1024 * 1024
+    except (TypeError, ValueError):
+        return base
+    if want <= 0:
+        return base
+    return max(1 * 1024 * 1024, min(want, ceiling))
 
 
 def dir_size(user_id: int) -> int:
@@ -110,15 +121,17 @@ def list_tree(user_id: int, rel: str = "") -> list[dict]:
     return out
 
 
-def write_file(user_id: int, rel: str, data: bytes, overwrite: bool = True) -> dict:
+def write_file(user_id: int, rel: str, data: bytes, overwrite: bool = True,
+               quota_mb: Optional[int] = None, allow_any_ext: bool = False) -> dict:
     target = safe_path(user_id, rel)
-    if target.suffix.lower() in EXECUTABLE_EXT:
+    if not allow_any_ext and target.suffix.lower() in EXECUTABLE_EXT:
         raise WorkspaceError("Исполняемые файлы запрещены.")
+    limit = quota_bytes(user_id, quota_mb)
     used = dir_size(user_id)
-    if used + len(data) > quota_bytes(user_id):
+    if used + len(data) > limit:
         raise WorkspaceError(
             f"Кончилось место: {used // 1024 // 1024} МБ из "
-            f"{quota_bytes(user_id) // 1024 // 1024} МБ.")
+            f"{limit // 1024 // 1024} МБ.")
     if target.exists() and not overwrite:
         raise WorkspaceError(f"Файл уже существует: {rel}")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -131,8 +144,10 @@ def write_file(user_id: int, rel: str, data: bytes, overwrite: bool = True) -> d
             "mime": mimetypes.guess_type(target.name)[0] or "application/octet-stream"}
 
 
-def write_text(user_id: int, rel: str, text: str) -> dict:
-    return write_file(user_id, rel, text.encode("utf-8"))
+def write_text(user_id: int, rel: str, text: str, quota_mb: Optional[int] = None,
+               allow_any_ext: bool = False) -> dict:
+    return write_file(user_id, rel, text.encode("utf-8"), quota_mb=quota_mb,
+                      allow_any_ext=allow_any_ext)
 
 
 def read_bytes(user_id: int, rel: str) -> bytes:
@@ -146,6 +161,16 @@ def read_bytes(user_id: int, rel: str) -> bytes:
 
 def read_text(user_id: int, rel: str) -> str:
     data = read_bytes(user_id, rel)
+    # pdf/docx/xlsx/pptx — это контейнеры: декодировать их бессмысленно,
+    # достаём из них плоский текст, иначе модель получает мусор.
+    try:
+        from . import extract as doc_extract
+        if doc_extract.can_extract(rel):
+            text = doc_extract.extract(rel, data)
+            if text:
+                return text
+    except Exception:  # noqa: BLE001
+        pass
     for enc in ("utf-8", "utf-8-sig", "cp1251", "latin-1"):
         try:
             text = data.decode(enc)
@@ -157,6 +182,14 @@ def read_text(user_id: int, rel: str) -> str:
     if len(text) > MAX_TEXT_READ:
         return text[:MAX_TEXT_READ] + "\n[... обрезано по лимиту ...]"
     return text
+
+
+def is_document(name: str) -> bool:
+    try:
+        from . import extract as doc_extract
+        return doc_extract.can_extract(name)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def rename(user_id: int, rel: str, new_name: str) -> dict:
@@ -188,7 +221,8 @@ def make_dir(user_id: int, rel: str) -> dict:
     return {"dir": rel}
 
 
-def zip_files(user_id: int, paths: list[str], zip_name: str = "archive.zip") -> dict:
+def zip_files(user_id: int, paths: list[str], zip_name: str = "archive.zip",
+              quota_mb: Optional[int] = None, allow_any_ext: bool = False) -> dict:
     name = sanitize(zip_name, "archive.zip")
     if not name.lower().endswith(".zip"):
         name += ".zip"
@@ -205,7 +239,8 @@ def zip_files(user_id: int, paths: list[str], zip_name: str = "archive.zip") -> 
                 for p in target.rglob("*"):
                     if p.is_file():
                         zf.write(p, p.relative_to(base).as_posix())
-    return write_file(user_id, name, buf.getvalue())
+    return write_file(user_id, name, buf.getvalue(), quota_mb=quota_mb,
+                      allow_any_ext=allow_any_ext)
 
 
 def unzip(user_id: int, rel: str, dest: str = "") -> dict:

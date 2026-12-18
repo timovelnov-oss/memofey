@@ -115,6 +115,10 @@ MAX_AGENT_STEPS = _env_int("MAX_AGENT_STEPS", 12)
 MAX_UPLOAD_BYTES = _env_int("MAX_UPLOAD_BYTES", 25 * 1024 * 1024)
 MAX_FILES_PER_CHAT = _env_int("MAX_FILES_PER_CHAT", 200)
 WORKSPACE_QUOTA_BYTES = _env_int("WORKSPACE_QUOTA_BYTES", 200 * 1024 * 1024)
+# Потолок, выше которого пользователь не поднимет свою квоту из настроек.
+WORKSPACE_QUOTA_MAX_BYTES = _env_int("WORKSPACE_QUOTA_MAX_BYTES",
+                                     max(WORKSPACE_QUOTA_BYTES, 2048 * 1024 * 1024))
+MAX_UPLOAD_BYTES_MAX = _env_int("MAX_UPLOAD_BYTES_MAX", 100 * 1024 * 1024)
 SEARCH_MAX_RESULTS = _env_int("SEARCH_MAX_RESULTS", 5)
 SEARCH_MAX_ROUNDS = _env_int("SEARCH_MAX_ROUNDS", 3)
 

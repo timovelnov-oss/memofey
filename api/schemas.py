@@ -56,6 +56,9 @@ class SettingsPatch(BaseModel):
     agent_auto_zip: Optional[bool] = None
     agent_allow_delete: Optional[bool] = None
     agent_workspace_quota_mb: Optional[int] = Field(default=None, ge=10, le=2048)
+    agent_allow_any_ext: Optional[bool] = None
+    agent_disabled_tools: Optional[list[str]] = Field(default=None, max_length=40)
+    max_upload_mb: Optional[int] = Field(default=None, ge=1, le=100)
     reasoning_view: Optional[bool] = None
 
 

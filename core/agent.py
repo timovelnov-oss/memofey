@@ -152,6 +152,27 @@ class AgentContext:
         self.files_touched: list[str] = []
         self.sources: list[str] = []
 
+    @property
+    def quota_mb(self) -> Optional[int]:
+        try:
+            value = int(self.settings.get("agent_workspace_quota_mb") or 0)
+        except (TypeError, ValueError):
+            return None
+        return value or None
+
+    @property
+    def allow_any_ext(self) -> bool:
+        return bool(self.settings.get("agent_allow_any_ext", False))
+
+    def save(self, rel: str, data: bytes) -> dict:
+        """Запись с учётом пользовательской квоты и разрешения расширений."""
+        return workspace.write_file(self.user_id, rel, data,
+                                    quota_mb=self.quota_mb,
+                                    allow_any_ext=self.allow_any_ext)
+
+    def save_text(self, rel: str, text: str) -> dict:
+        return self.save(rel, text.encode("utf-8"))
+
 
 async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
     try:
@@ -165,8 +186,7 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
             return workspace.read_text(ctx.user_id, str(args["path"]))
 
         if name == "write_file":
-            res = workspace.write_text(ctx.user_id, str(args["path"]),
-                                       str(args.get("content") or ""))
+            res = ctx.save_text(str(args["path"]), str(args.get("content") or ""))
             ctx.files_touched.append(res["path"])
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
@@ -177,7 +197,7 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
             text = workspace.read_text(ctx.user_id, path)
             if find not in text:
                 return json.dumps({"error": "Фрагмент не найден."}, ensure_ascii=False)
-            res = workspace.write_text(ctx.user_id, path, text.replace(find, repl, 1))
+            res = ctx.save_text(path, text.replace(find, repl, 1))
             ctx.files_touched.append(res["path"])
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
@@ -202,7 +222,9 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
             if isinstance(paths, str):
                 paths = [paths]
             res = workspace.zip_files(ctx.user_id, [str(p) for p in paths],
-                                      str(args.get("zip_name") or "archive.zip"))
+                                      str(args.get("zip_name") or "archive.zip"),
+                                      quota_mb=ctx.quota_mb,
+                                      allow_any_ext=ctx.allow_any_ext)
             ctx.files_touched.append(res["path"])
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
@@ -224,7 +246,7 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
             data, real_ext = documents.build(ext, title, sections, images)
             if not name.lower().endswith(real_ext):
                 name = name.rsplit(".", 1)[0] + real_ext
-            res = workspace.write_file(ctx.user_id, name, data)
+            res = ctx.save(name, data)
             ctx.files_touched.append(res["path"])
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
@@ -243,7 +265,7 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
                 text = workspace.read_text(ctx.user_id, doc_rel)
                 mark = (f"\n![{img_rel}]({img_rel})\n" if ext in (".md", ".html", ".htm")
                         else f"\n[IMG: {img_rel}]\n")
-                res = workspace.write_text(ctx.user_id, doc_rel, text + mark)
+                res = ctx.save_text(doc_rel, text + mark)
             else:
                 return json.dumps({"error": f"Не умею вставлять в {ext}"}, ensure_ascii=False)
             ctx.files_touched.append(res["path"])
@@ -270,6 +292,16 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
                           ensure_ascii=False)
 
 
+def _active_tools(settings: dict) -> list[dict]:
+    """Инструменты с учётом выключенных пользователем и запрета удаления."""
+    disabled = set(settings.get("agent_disabled_tools") or [])
+    if not settings.get("agent_allow_delete", True):
+        disabled.add("delete_file")
+    if not settings.get("search"):
+        disabled.add("web_search")
+    return [t for t in TOOLS if t["function"]["name"] not in disabled]
+
+
 def _system_prompt(settings: dict, agent: bool, search: bool) -> str:
     base = AGENT_SYSTEM if agent else CHAT_SYSTEM
     custom = (settings.get("system_prompt") or "").strip()
@@ -277,7 +309,9 @@ def _system_prompt(settings: dict, agent: bool, search: bool) -> str:
         base += "\nДОПОЛНИТЕЛЬНЫЕ УКАЗАНИЯ ПОЛЬЗОВАТЕЛЯ:\n" + custom[:2000]
     if agent:
         base += ("\nФайлы пользователя доступны по относительным путям, "
-                 "например uploads/photo.jpg или отчёт.docx.")
+                 "например uploads/photo.jpg или отчёт.docx. "
+                 "pdf, docx, xlsx и pptx читаются как текст через read_file — "
+                 "не пытайся распаковывать их как zip.")
     if search:
         base += SEARCH_SUFFIX
     return base
@@ -362,7 +396,7 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
                 top_p=float(settings.get("top_p") or 1.0),
                 max_tokens=max_tokens,
                 thinking=bool(settings.get("thinking")),
-                tools=TOOLS if use_tools else None,
+                tools=_active_tools(settings) if use_tools else None,
             ):
                 if event["type"] == "delta":
                     text_parts.append(event["text"])

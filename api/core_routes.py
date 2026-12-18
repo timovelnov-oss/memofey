@@ -48,7 +48,10 @@ async def get_settings(user: dict = Depends(auth.current_user)) -> dict:
         "search_available": bool(config.TAVILY_API_KEY),
         "hints": {
             "max_tokens_limit": 65536,
-            "workspace_quota_mb": config.WORKSPACE_QUOTA_BYTES // 1024 // 1024,
+            "workspace_quota_mb": workspace.quota_bytes(uid) // 1024 // 1024,
+            "workspace_quota_max_mb": config.WORKSPACE_QUOTA_MAX_BYTES // 1024 // 1024,
+            "max_upload_mb": config.MAX_UPLOAD_BYTES_MAX // 1024 // 1024,
+            "default_upload_mb": config.MAX_UPLOAD_BYTES // 1024 // 1024,
         },
     }
 
@@ -69,6 +72,27 @@ async def patch_settings(payload: SettingsPatch,
             state = await store.limit_state(uid)
             if state["exhausted"]:
                 raise HTTPException(402, "Лимит на сегодня исчерпан")
+    if "agent_workspace_quota_mb" in patch:
+        # Потолок задаёт владелец сервера — выше него квоту не поднять.
+        ceiling = config.WORKSPACE_QUOTA_MAX_BYTES // 1024 // 1024
+        try:
+            wanted = int(patch["agent_workspace_quota_mb"])
+        except (TypeError, ValueError):
+            wanted = 0
+        if wanted > ceiling:
+            patch["agent_workspace_quota_mb"] = ceiling
+    if "max_upload_mb" in patch:
+        ceiling = config.MAX_UPLOAD_BYTES_MAX // 1024 // 1024
+        try:
+            wanted = int(patch["max_upload_mb"])
+        except (TypeError, ValueError):
+            wanted = 0
+        patch["max_upload_mb"] = max(1, min(wanted or 1, ceiling))
+    if "agent_disabled_tools" in patch:
+        from core.agent import TOOLS as _TOOLS
+        known = {t.get("function", {}).get("name") for t in _TOOLS}
+        patch["agent_disabled_tools"] = [n for n in (patch["agent_disabled_tools"] or [])
+                                         if n in known]
     settings = await store.update_settings(uid, patch)
     return {"settings": settings, "limits": await store.limit_state(uid)}
 

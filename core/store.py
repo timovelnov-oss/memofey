@@ -134,6 +134,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "agent_auto_zip": True,
     "agent_allow_delete": True,
     "agent_workspace_quota_mb": 200,
+    "agent_allow_any_ext": False,
+    "agent_disabled_tools": [],
+    "max_upload_mb": 25,
     "reasoning_view": True,
 }
 

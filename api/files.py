@@ -30,14 +30,28 @@ def _thumb(data: bytes, side: int = 512) -> Optional[str]:
         return None
 
 
+def _upload_limit(settings: dict) -> int:
+    """Лимит одного файла: пользовательский, но не выше серверного потолка."""
+    ceiling = int(config.MAX_UPLOAD_BYTES_MAX)
+    try:
+        mb = int(settings.get("max_upload_mb") or 0)
+    except (TypeError, ValueError):
+        mb = 0
+    if mb <= 0:
+        return min(int(config.MAX_UPLOAD_BYTES), ceiling)
+    return max(1 * 1024 * 1024, min(mb * 1024 * 1024, ceiling))
+
+
 @router.get("")
 async def list_files(chat_id: Optional[str] = None,
                      user: dict = Depends(auth.current_user)) -> dict:
     uid = int(user["id"])
+    settings = await store.get_settings(uid)
     files = await store.list_files(uid, chat_id)
     count, size = await store.files_usage(uid)
+    quota = workspace.quota_bytes(uid, settings.get("agent_workspace_quota_mb"))
     return {"files": files, "count": count, "bytes": size,
-            "quota_bytes": config.WORKSPACE_QUOTA_BYTES,
+            "quota_bytes": quota,
             "workspace_bytes": workspace.dir_size(uid)}
 
 
@@ -46,19 +60,22 @@ async def upload(file: UploadFile = File(...),
                  chat_id: Optional[str] = Query(default=None),
                  user: dict = Depends(auth.current_user)) -> dict:
     uid = int(user["id"])
+    settings = await store.get_settings(uid)
     raw = await file.read()
     if not raw:
         raise HTTPException(400, "Пустой файл")
-    if len(raw) > config.MAX_UPLOAD_BYTES:
-        raise HTTPException(413, f"Файл больше {config.MAX_UPLOAD_BYTES // 1024 // 1024} МБ")
-    _, used_bytes = await store.files_usage(uid)
-    if used_bytes + len(raw) > config.WORKSPACE_QUOTA_BYTES:
+    upload_limit = _upload_limit(settings)
+    if len(raw) > upload_limit:
+        raise HTTPException(413, f"Файл больше {upload_limit // 1024 // 1024} МБ")
+    quota = workspace.quota_bytes(uid, settings.get("agent_workspace_quota_mb"))
+    if workspace.dir_size(uid) + len(raw) > quota:
         raise HTTPException(413, "Закончилось место в хранилище")
 
     name = workspace.sanitize(file.filename or "file.bin", "file.bin")
     rel = f"uploads/{name}"
     try:
-        saved = workspace.write_file(uid, rel, raw)
+        saved = workspace.write_file(uid, rel, raw,
+                                     quota_mb=settings.get("agent_workspace_quota_mb"))
     except workspace.WorkspaceError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -66,6 +83,7 @@ async def upload(file: UploadFile = File(...),
     row = await store.add_file(uid, name, saved["path"], len(raw), mime, chat_id)
     row["thumb"] = _thumb(raw) if mime.startswith("image/") else None
     row["is_text"] = workspace.is_text_ext(name)
+    row["is_document"] = workspace.is_document(name)
     return {"file": row}
 
 
@@ -116,13 +134,15 @@ async def delete(file_id: str, user: dict = Depends(auth.current_user)) -> dict:
 @router.get("/workspace/tree")
 async def tree(path: str = "", user: dict = Depends(auth.current_user)) -> dict:
     uid = int(user["id"])
+    settings = await store.get_settings(uid)
     try:
         items = workspace.list_tree(uid, path)
     except workspace.WorkspaceError as exc:
         raise HTTPException(400, str(exc)) from exc
+    quota = workspace.quota_bytes(uid, settings.get("agent_workspace_quota_mb"))
     return {"path": path, "items": items,
             "used": workspace.dir_size(uid),
-            "quota": config.WORKSPACE_QUOTA_BYTES}
+            "quota": quota}
 
 
 @router.get("/workspace/download")

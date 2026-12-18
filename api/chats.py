@@ -14,6 +14,25 @@ from .schemas import ChatCreateIn, ChatPatchIn, SendIn
 router = APIRouter(prefix="/api/chats", tags=["chats"])
 
 
+def _attachment_text(path: str, name: str, data: bytes) -> Optional[str]:
+    """Текст вложения: документы извлекаем, обычный текст читаем как есть.
+
+    Раньше pdf/docx/xlsx/pptx просто декодировались как latin-1 и модель
+    получала мусор. Теперь сначала пробуем нормальное извлечение.
+    """
+    try:
+        from core import extract as doc_extract
+        if doc_extract.can_extract(name) or doc_extract.can_extract(path):
+            text = doc_extract.extract(name or path, data)
+            if text:
+                return text[:24_000]
+    except Exception:  # noqa: BLE001
+        pass
+    if workspace.is_text_ext(name) and len(data) < 100_000:
+        return data.decode("utf-8", "replace")[:24_000]
+    return None
+
+
 @router.get("")
 async def list_chats(user: dict = Depends(auth.current_user)) -> dict:
     return {"chats": await store.list_chats(int(user["id"]))}
@@ -105,16 +124,25 @@ async def send(chat_id: str, payload: SendIn,
                 continue
             except workspace.WorkspaceError:
                 pass
-        attachments.append({"name": row["name"], "path": row["path"], "mime": row["mime"]})
+        item = {"name": row["name"], "path": row["path"], "mime": row["mime"]}
+        try:
+            text = _attachment_text(row["path"], row["name"],
+                                    workspace.read_bytes(uid, row["path"]))
+            if text:
+                item["text"] = text
+        except workspace.WorkspaceError:
+            pass
+        attachments.append(item)
     for rel in payload.attachment_paths:
         try:
             data = workspace.read_bytes(uid, rel)
         except workspace.WorkspaceError:
             continue
-        item = {"name": rel.rsplit("/", 1)[-1], "path": rel,
-                "mime": workspace.guess_mime(rel)}
-        if workspace.is_text_ext(rel) and len(data) < 100_000:
-            item["text"] = data.decode("utf-8", "replace")[:24_000]
+        name = rel.rsplit("/", 1)[-1]
+        item = {"name": name, "path": rel, "mime": workspace.guess_mime(rel)}
+        text = _attachment_text(rel, name, data)
+        if text:
+            item["text"] = text
         attachments.append(item)
 
     if attachments:
@@ -126,6 +154,12 @@ async def send(chat_id: str, payload: SendIn,
             payload.text = payload.text + "\n\n" + "\n\n".join(parts)
         elif parts:
             payload.text = "\n\n".join(parts)
+        else:
+            # Файлы есть, но текста в них нет — прямо говорим модели, что это.
+            names = ", ".join(a.get("name") or a.get("path") or "файл"
+                              for a in attachments)
+            note = f"[Приложены файлы без извлекаемого текста: {names}]"
+            payload.text = (payload.text + "\n\n" + note) if payload.text else note
 
     if not payload.text.strip() and not attachments:
         raise HTTPException(400, "Пустое сообщение")
