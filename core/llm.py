@@ -20,21 +20,29 @@ class LLMError(Exception):
 
 
 def _payload(model: registry.Model, messages: list, temperature: float, top_p: float,
-             max_tokens: int, thinking: bool, stream: bool,
-             tools: Optional[list] = None) -> dict:
+             max_tokens: Optional[int], thinking: bool, stream: bool,
+             tools: Optional[list] = None, effort: str = "") -> dict:
     body: dict = {
         "model": model.model_id,
         "messages": messages,
         "temperature": max(0.0, min(2.0, float(temperature))),
         "top_p": max(0.01, min(1.0, float(top_p))),
-        "max_tokens": int(max_tokens),
         "stream": stream,
     }
-    if model.provider == "groq":
-        body["reasoning_effort"] = "low" if thinking else "none"
-        body["reasoning_format"] = "hidden"
-    elif thinking:
-        body["reasoning_effort"] = "medium"
+    # max_tokens=None — режим «авто»: лимит длины выбирает провайдер.
+    if max_tokens is not None:
+        body["max_tokens"] = int(max_tokens)
+
+    level = (effort or "").strip().lower()
+    if level not in ("none", "low", "medium", "high"):
+        level = "medium" if thinking else ""
+    if level:
+        if model.provider == "groq":
+            body["reasoning_effort"] = "low" if level in ("low", "medium") else level
+            body["reasoning_format"] = "hidden"
+        else:
+            body["reasoning_effort"] = level
+
     if stream:
         body["stream_options"] = {"include_usage": True}
     if tools:
@@ -120,18 +128,20 @@ def messages_tokens(messages: list) -> int:
 
 async def stream_chat(model: registry.Model, messages: list, *,
                       temperature: float = 0.4, top_p: float = 1.0,
-                      max_tokens: int = 4096, thinking: bool = False,
-                      tools: Optional[list] = None) -> AsyncIterator[dict]:
+                      max_tokens: Optional[int] = 4096, thinking: bool = False,
+                      tools: Optional[list] = None,
+                      effort: str = "") -> AsyncIterator[dict]:
     """Отдаёт события: delta / reasoning / usage / tool_calls / done / error.
 
     Стрим идёт от провайдера как есть; вызывающий слой решает, что показывать.
+    max_tokens=None означает «авто»: поле не отправляем вовсе.
     """
     provider = _provider(model)
     if not provider.available:
         raise LLMError(f"Не задан {provider.env_name}.", status=0)
 
     body = _payload(model, messages, temperature, top_p, max_tokens, thinking,
-                    stream=True, tools=tools)
+                    stream=True, tools=tools, effort=effort)
     last_error = "Неизвестная ошибка провайдера."
     timeout = httpx.Timeout(config.AI_REQUEST_TIMEOUT, connect=config.AI_CONNECT_TIMEOUT)
 

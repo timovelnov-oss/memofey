@@ -16,7 +16,7 @@ from typing import Any, Iterable, Optional
 
 import aiosqlite
 
-from . import config, registry
+from . import config, prices, registry
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -75,6 +75,13 @@ CREATE TABLE IF NOT EXISTS usage (
 );
 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
 
+CREATE TABLE IF NOT EXISTS provider_balance (
+    provider   TEXT PRIMARY KEY,
+    amount     REAL NOT NULL DEFAULT 0,
+    note       TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS files (
     id         TEXT PRIMARY KEY,
     user_id    INTEGER NOT NULL,
@@ -121,6 +128,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "temperature": 0.4,
     "top_p": 1.0,
     "thinking": False,
+    "effort": "auto",
+    "answer_length": "normal",
     "agent": True,
     "search": False,
     "max_tokens": config.NEURO_MAX_TOKENS,
@@ -594,6 +603,166 @@ async def usage_history(tg_id: int, days: int = 14) -> list[dict]:
         row = await cur.fetchone()
         out.append({"day": day, "weighted": float(row["w"]), "tokens_in": int(row["ti"]),
                     "tokens_out": int(row["to_"]), "requests": int(row["r"])})
+    return out
+
+
+def _since_day(days: int) -> str:
+    """Начало периода в днях: 0 — сегодня, 7 — последние 7 дней, и т.д."""
+    tz = timezone(timedelta(hours=config.LIMIT_TZ_OFFSET_HOURS))
+    span = max(1, int(days))
+    return (datetime.now(tz) - timedelta(days=span - 1)).strftime("%Y-%m-%d")
+
+
+async def admin_usage(days: int = 7) -> dict:
+    """Статистика для админки: по пользователям, моделям и дням."""
+    c = conn()
+    first_day = _since_day(days) if days > 0 else "0000-00-00"
+    where = "WHERE u.day >= ?" if days > 0 else ""
+    args: tuple = (first_day,) if days > 0 else ()
+
+    cur = await c.execute(
+        f"""SELECT u.user_id, u.model_key,
+                   SUM(u.tokens_in) ti, SUM(u.tokens_out) to_,
+                   SUM(u.weighted) w, SUM(u.requests) r
+            FROM usage u {where}
+            GROUP BY u.user_id, u.model_key""", args)
+    rows = [dict(r) for r in await cur.fetchall()]
+
+    # Имена пользователей: одним запросом, чтобы не бить базу в цикле.
+    users: dict[int, dict] = {}
+    if rows:
+        ids = sorted({int(r["user_id"]) for r in rows})
+        marks = ",".join("?" * len(ids))
+        cur = await c.execute(
+            f"""SELECT id, username, first_name, role FROM users WHERE id IN ({marks})""",
+            tuple(ids))
+        for r in await cur.fetchall():
+            users[int(r["id"])] = dict(r)
+
+    by_user: dict[int, dict] = {}
+    by_model: dict[str, dict] = {}
+    by_provider: dict[str, dict] = {}
+
+    for r in rows:
+        uid = int(r["user_id"])
+        key = str(r["model_key"])
+        model = registry.get_model(key)
+        cost = prices.cost_rub(model, int(r["ti"]), int(r["to_"])) or 0.0
+
+        info = users.get(uid) or {}
+        u = by_user.setdefault(uid, {
+            "user_id": uid,
+            "username": info.get("username"),
+            "first_name": info.get("first_name"),
+            "role": info.get("role") or "user",
+            "tokens_in": 0, "tokens_out": 0, "weighted": 0.0,
+            "requests": 0, "cost_rub": 0.0, "models": {},
+        })
+        u["tokens_in"] += int(r["ti"])
+        u["tokens_out"] += int(r["to_"])
+        u["weighted"] += float(r["w"])
+        u["requests"] += int(r["r"])
+        u["cost_rub"] += cost
+        u["models"][key] = {
+            "tokens_in": int(r["ti"]), "tokens_out": int(r["to_"]),
+            "requests": int(r["r"]), "cost_rub": round(cost, 4),
+        }
+
+        m = by_model.setdefault(key, {
+            "model": key, "label": model.label, "provider": model.provider,
+            "tokens_in": 0, "tokens_out": 0, "requests": 0,
+            "weighted": 0.0, "cost_rub": 0.0, "free": model.free,
+        })
+        m["tokens_in"] += int(r["ti"])
+        m["tokens_out"] += int(r["to_"])
+        m["requests"] += int(r["r"])
+        m["weighted"] += float(r["w"])
+        m["cost_rub"] += cost
+
+        p = by_provider.setdefault(model.provider, {
+            "provider": model.provider, "label": registry.PROVIDERS[model.provider].label,
+            "tokens_in": 0, "tokens_out": 0, "requests": 0, "cost_rub": 0.0,
+        })
+        p["tokens_in"] += int(r["ti"])
+        p["tokens_out"] += int(r["to_"])
+        p["requests"] += int(r["r"])
+        p["cost_rub"] += cost
+
+    for bucket in list(by_user.values()) + list(by_model.values()) + list(by_provider.values()):
+        bucket["cost_rub"] = round(float(bucket["cost_rub"]), 4)
+        bucket["weighted"] = round(float(bucket.get("weighted") or 0), 2)
+
+    # Дневной ряд — для графика.
+    dwhere = "WHERE day >= ?" if days > 0 else ""
+    cur = await c.execute(
+        f"""SELECT day, SUM(tokens_in) ti, SUM(tokens_out) to_,
+                   SUM(weighted) w, SUM(requests) r
+            FROM usage {dwhere} GROUP BY day ORDER BY day""", args)
+    by_day = [{
+        "day": r["day"], "tokens_in": int(r["ti"]), "tokens_out": int(r["to_"]),
+        "weighted": round(float(r["w"]), 2), "requests": int(r["r"]),
+    } for r in await cur.fetchall()]
+
+    return {
+        "days": days,
+        "since": first_day if days > 0 else None,
+        "users": sorted(by_user.values(), key=lambda x: -x["cost_rub"]),
+        "models": sorted(by_model.values(), key=lambda x: -x["cost_rub"]),
+        "providers": sorted(by_provider.values(), key=lambda x: -x["cost_rub"]),
+        "by_day": by_day,
+        "totals": {
+            "cost_rub": round(sum(float(x["cost_rub"]) for x in by_model.values()), 4),
+            "tokens_in": sum(int(x["tokens_in"]) for x in by_model.values()),
+            "tokens_out": sum(int(x["tokens_out"]) for x in by_model.values()),
+            "requests": sum(int(x["requests"]) for x in by_model.values()),
+        },
+    }
+
+
+# --------------------------------------------------------------------------
+# Балансы провайдеров: ручные значения, которые админ вводит сам
+# --------------------------------------------------------------------------
+
+async def provider_balance(provider: str) -> Optional[dict]:
+    c = conn()
+    cur = await c.execute("SELECT * FROM provider_balance WHERE provider=?", (provider,))
+    row = await cur.fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    if d.get("updated_at"):
+        d["updated_at"] = iso(float(d["updated_at"]))
+    return d
+
+
+async def set_provider_balance(provider: str, amount: float, note: str,
+                               actor: int) -> dict:
+    async with tx() as c:
+        await c.execute(
+            """INSERT INTO provider_balance (provider, amount, note, updated_at)
+               VALUES (?,?,?,?)
+               ON CONFLICT(provider) DO UPDATE SET
+                 amount=excluded.amount, note=excluded.note,
+                 updated_at=excluded.updated_at""",
+            (provider, float(amount), note[:200], now()),
+        )
+        await c.execute(
+            "INSERT INTO audit (id, actor, action, target, data, created_at) VALUES (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, actor, "provider_balance", None,
+             json.dumps({"provider": provider, "amount": amount}), now()),
+        )
+    return {**(await provider_balance(provider) or {}), "provider": provider}
+
+
+async def all_provider_balances() -> dict[str, dict]:
+    c = conn()
+    cur = await c.execute("SELECT * FROM provider_balance")
+    out: dict[str, dict] = {}
+    for r in await cur.fetchall():
+        d = dict(r)
+        if d.get("updated_at"):
+            d["updated_at"] = iso(float(d["updated_at"]))
+        out[d["provider"]] = d
     return out
 
 

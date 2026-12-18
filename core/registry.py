@@ -156,8 +156,89 @@ if DEFAULT_MODEL not in MODELS:
     DEFAULT_MODEL = "qwen-3.8-27b"
 
 
+def _usable(key: str) -> bool:
+    model = MODELS.get(key)
+    return bool(model) and PROVIDERS[model.provider].available
+
+
+# Модель по умолчанию не должна упираться в неподключённого провайдера:
+# иначе первый же запрос нового пользователя падает с 401/403 провайдера.
+if not _usable(DEFAULT_MODEL):
+    _fallback_order = [
+        "deepseek-v4.1-flash-1017",
+        "qwen-3.8-max",
+        "gpt-6.3-astra",
+        "octav-deepseek-v4.1-flash",
+        "octav-qwen-3.8-max",
+        "octav-gpt-6.3-astra",
+    ]
+    for _candidate in _fallback_order:
+        if _usable(_candidate):
+            DEFAULT_MODEL = _candidate
+            break
+    else:
+        # Совсем нет ключей — оставляем как есть, ошибка будет понятной.
+        pass
+
+
 def get_model(key: Optional[str]) -> Model:
     return MODELS.get(key or "") or MODELS[DEFAULT_MODEL]
+
+
+# --------------------------------------------------------------------------
+# Провайдеры, которые отказали по авторизации (401/403).
+#
+# Наличие ключа в env ещё не значит, что ключ живой: отозванный или
+# заблокированный ключ отдаёт 403 на каждый запрос. Если доверять только
+# наличию переменной, новый пользователь получает мёртвую модель по умолчанию
+# и «чат не отвечает». Поэтому запоминаем отказ и уводим запросы на живого
+# провайдера до перезапуска процесса.
+# --------------------------------------------------------------------------
+
+_dead: dict[str, str] = {}
+
+
+def mark_dead(provider: str, reason: str = "") -> None:
+    if provider and provider not in _dead:
+        _dead[provider] = reason[:200] or "отказ авторизации"
+
+
+def mark_alive(provider: str) -> None:
+    _dead.pop(provider, None)
+
+
+def is_dead(provider: str) -> bool:
+    return provider in _dead
+
+
+def dead_providers() -> dict[str, str]:
+    return dict(_dead)
+
+
+def usable_models(exclude: Optional[set[str]] = None) -> list[Model]:
+    """Модели, у которых есть ключ и провайдер не отказал по авторизации."""
+    skip = exclude or set()
+    return [m for m in MODELS.values()
+            if PROVIDERS[m.provider].available
+            and m.provider not in _dead
+            and m.key not in skip]
+
+
+def pick_fallback(current: Model, exclude: Optional[set[str]] = None) -> Optional[Model]:
+    """Замена отказавшей модели: сначала та же цена/класс, потом любая живая."""
+    skip = set(exclude or ())
+    skip.add(current.key)
+
+    candidates = usable_models(skip)
+    if not candidates:
+        return None
+
+    # Порядок: тот же провайдер (если жив) → бесплатная → дешёвая по множителю.
+    def score(m: Model) -> tuple:
+        return (m.provider != current.provider, not m.free, m.multiplier, m.key)
+
+    candidates.sort(key=score)
+    return candidates[0]
 
 
 def paid_models() -> list[Model]:

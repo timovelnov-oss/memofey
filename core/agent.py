@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import AsyncIterator, Optional
 
-from . import config, documents, llm, registry, store, workspace
+from . import config, documents, llm, prices, registry, store, workspace
 
 AGENT_SYSTEM = (
     "Ты — Нейрофей в режиме агента внутри приложения. Отвечай на русском языке, по делу.\n"
@@ -317,6 +318,55 @@ def _system_prompt(settings: dict, agent: bool, search: bool) -> str:
     return base
 
 
+# Пресеты длины ответа. None — «авто»: поле max_tokens не отправляем.
+ANSWER_LENGTH_TOKENS: dict[str, Optional[int]] = {
+    "auto": None,
+    "short": 1024,
+    "normal": 4096,
+    "detailed": 8192,
+    "max": 16384,
+}
+
+# Пресеты усилий. "auto" — модель решает сама, поле не отправляем.
+EFFORT_LEVELS = ("auto", "off", "low", "medium", "high")
+
+
+def _max_tokens_for(settings: dict, agent: bool) -> Optional[int]:
+    """Длина ответа: пресет важнее точного числа, «авто» не шлёт лимит."""
+    preset = str(settings.get("answer_length") or "").strip().lower()
+    if preset in ANSWER_LENGTH_TOKENS:
+        limit = ANSWER_LENGTH_TOKENS[preset]
+        # Агенту нужен запас на вызовы инструментов, иначе шаги обрываются.
+        if agent and limit is not None:
+            limit = max(limit, config.AGENT_MAX_TOKENS)
+        return limit
+
+    value = settings.get("max_tokens")
+    if value in (None, 0, "auto", ""):
+        return None
+    try:
+        tokens = int(value)
+    except (TypeError, ValueError):
+        return None
+    if tokens <= 0:
+        return None
+    if agent:
+        tokens = max(tokens, config.AGENT_MAX_TOKENS)
+    return tokens
+
+
+def _effort_for(settings: dict) -> str:
+    """Уровень усилий с совместимостью: старый thinking=true → medium."""
+    level = str(settings.get("effort") or "auto").strip().lower()
+    if level in EFFORT_LEVELS:
+        if level == "auto":
+            return ""
+        if level == "off":
+            return "none"
+        return level
+    return "medium" if settings.get("thinking") else ""
+
+
 async def stream_answer(user_id: int, chat_id: str, user_text: str,
                         attachments: Optional[list[dict]] = None,
                         source: str = "app") -> AsyncIterator[dict]:
@@ -375,14 +425,28 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
         except Exception:  # noqa: BLE001
             pass
 
-    max_tokens = int(settings.get("max_tokens") or config.NEURO_MAX_TOKENS)
-    if agent:
-        max_tokens = max(max_tokens, config.AGENT_MAX_TOKENS)
+    max_tokens = _max_tokens_for(settings, agent)
+    effort = _effort_for(settings)
     max_steps = int(settings.get("agent_max_steps") or config.MAX_AGENT_STEPS)
+
+    # Провайдер уже отказывал в этом процессе — не тратим запрос впустую.
+    if registry.is_dead(model.provider):
+        alt = registry.pick_fallback(model)
+        if alt is not None:
+            yield {"type": "notice",
+                   "message": f"{model.label} недоступна: "
+                              f"{registry.PROVIDERS[model.provider].env_name}. "
+                              f"Переключаюсь на {alt.label}."}
+            model = alt
+            agent = bool(settings.get("agent")) and model.tools
+            max_tokens = _max_tokens_for(settings, agent)
 
     totals_in = totals_out = 0
     final_text = ""
     step = 0
+    tool_log: list[dict] = []
+    swaps = 0
+    started = time.monotonic()
 
     try:
         while step <= (max_steps if agent else 0):
@@ -390,26 +454,54 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
             tool_calls: list[dict] = []
             text_parts: list[str] = []
             usage: dict = {}
-            async for event in llm.stream_chat(
-                model, messages,
-                temperature=float(settings.get("temperature") or 0.4),
-                top_p=float(settings.get("top_p") or 1.0),
-                max_tokens=max_tokens,
-                thinking=bool(settings.get("thinking")),
-                tools=_active_tools(settings) if use_tools else None,
-            ):
-                if event["type"] == "delta":
-                    text_parts.append(event["text"])
-                    if settings.get("stream", True):
-                        yield {"type": "delta", "text": event["text"]}
-                elif event["type"] == "reasoning":
-                    if settings.get("reasoning_view", True):
-                        yield {"type": "reasoning", "text": event["text"]}
-                elif event["type"] == "done":
-                    tool_calls = event.get("tool_calls") or []
-                    usage = event.get("usage") or {}
-                    final_text = event.get("text") or "".join(text_parts)
+            swapped = False
 
+            try:
+                async for event in llm.stream_chat(
+                    model, messages,
+                    temperature=float(settings.get("temperature") or 0.4),
+                    top_p=float(settings.get("top_p") or 1.0),
+                    max_tokens=max_tokens,
+                    thinking=bool(settings.get("thinking")),
+                    tools=_active_tools(settings) if use_tools else None,
+                    effort=effort,
+                ):
+                    if event["type"] == "delta":
+                        text_parts.append(event["text"])
+                        if settings.get("stream", True):
+                            yield {"type": "delta", "text": event["text"]}
+                    elif event["type"] == "reasoning":
+                        if settings.get("reasoning_view", True):
+                            yield {"type": "reasoning", "text": event["text"]}
+                    elif event["type"] == "done":
+                        tool_calls = event.get("tool_calls") or []
+                        usage = event.get("usage") or {}
+                        final_text = event.get("text") or "".join(text_parts)
+            except llm.LLMError as exc:
+                # Ключ может быть отозван или заблокирован: наличие переменной
+                # окружения ничего не гарантирует. Уводим запрос на живую
+                # модель, иначе пользователь видит «чат не отвечает».
+                alt = None
+                if exc.status in (401, 403) and swaps < 3:
+                    registry.mark_dead(model.provider, str(exc))
+                    alt = registry.pick_fallback(model)
+                if alt is None:
+                    raise
+                swaps += 1
+                yield {"type": "notice",
+                       "message": f"{model.label} недоступна: "
+                                  f"{registry.PROVIDERS[model.provider].env_name}. "
+                                  f"Переключаюсь на {alt.label}."}
+                model = alt
+                agent = bool(settings.get("agent")) and model.tools
+                max_tokens = _max_tokens_for(settings, agent)
+                swapped = True
+
+            if swapped:
+                # Тот же шаг повторяем на другой модели — прогресс не теряем.
+                continue
+
+            registry.mark_alive(model.provider)
             totals_in += int(usage.get("tokens_in") or 0)
             totals_out += int(usage.get("tokens_out") or 0)
 
@@ -426,8 +518,10 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
                     yield {"type": "tool", "name": name, "args": args,
                            "label": _tool_label(name, args)}
                     result = await _run_tool(ctx, name, args)
-                    yield {"type": "tool_result", "name": name,
-                           "ok": not result.strip().startswith('{"error"'),
+                    ok = not result.strip().startswith('{"error"')
+                    tool_log.append({"name": name, "label": _tool_label(name, args),
+                                     "ok": ok})
+                    yield {"type": "tool_result", "name": name, "ok": ok,
                            "preview": result[:300]}
                     messages.append({"role": "tool", "tool_call_id": call.get("id"),
                                      "content": result})
@@ -441,9 +535,27 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
             final_text = "Готово."
 
         await store.record_usage(user_id, model.key, totals_in, totals_out)
-        meta = {"model": model.key, "files": ctx.files_touched,
-                "sources": ctx.sources[:5],
-                "usage": {"tokens_in": totals_in, "tokens_out": totals_out}}
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        cost = prices.cost_rub(model, totals_in, totals_out)
+        meta = {
+            "model": model.key,
+            "model_label": model.label,
+            "provider": model.provider,
+            "files": ctx.files_touched,
+            "sources": ctx.sources[:5],
+            "usage": {"tokens_in": totals_in, "tokens_out": totals_out},
+            "cost_rub": cost,
+            "elapsed_ms": elapsed_ms,
+            "steps": step,
+            "tools": tool_log,
+            "params": {
+                "temperature": float(settings.get("temperature") or 0.4),
+                "top_p": float(settings.get("top_p") or 1.0),
+                "effort": effort or "auto",
+                "answer_length": str(settings.get("answer_length") or "auto"),
+                "max_tokens": max_tokens,
+            },
+        }
         saved = await store.add_message(chat_id, "assistant", final_text, meta)
         if source == "app":
             try:
@@ -455,7 +567,8 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
         yield {"type": "done", "message": saved, "files": ctx.files_touched,
                "sources": ctx.sources[:5], "limits": state,
                "usage": {"tokens_in": totals_in, "tokens_out": totals_out,
-                         "model": model.key}}
+                         "model": model.key, "cost_rub": cost,
+                         "elapsed_ms": elapsed_ms, "steps": step}}
 
     except llm.LLMError as exc:
         msg = str(exc)

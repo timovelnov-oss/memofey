@@ -62,6 +62,18 @@ async def patch_settings(payload: SettingsPatch,
     uid = int(user["id"])
     patch = {k: v for k, v in payload.model_dump(exclude_none=True).items()}
     role = user.get("role")
+    if "effort" in patch:
+        allowed = ("auto", "off", "low", "medium", "high")
+        value = str(patch["effort"]).strip().lower()
+        if value not in allowed:
+            raise HTTPException(400, "Неизвестный уровень усилий")
+        patch["effort"] = value
+    if "answer_length" in patch:
+        allowed = ("auto", "short", "normal", "detailed", "max")
+        value = str(patch["answer_length"]).strip().lower()
+        if value not in allowed:
+            raise HTTPException(400, "Неизвестная длина ответа")
+        patch["answer_length"] = value
     if "search" in patch and patch["search"] and not config.TAVILY_API_KEY:
         raise HTTPException(400, "Поиск недоступен: не задан TAVILY_API_KEY")
     if "model" in patch:

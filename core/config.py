@@ -138,7 +138,7 @@ def _apk_path() -> Path:
 
 
 APK_PATH = _apk_path()
-APK_VERSION = _env("APK_VERSION", "0.1.0-beta")
+APK_VERSION = _env("APK_VERSION", "0.1.1-beta")
 
 # --- Логи -------------------------------------------------------------------
 LOG_LEVEL = _env("LOG_LEVEL", "INFO")

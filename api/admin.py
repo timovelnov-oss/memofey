@@ -1,10 +1,14 @@
 """Админка: юзеры, роли, баны, токены, статистика, рассылка, аудит."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import csv
+import io
 
-from core import auth, config, registry, store
-from .schemas import BanIn, BroadcastIn, RoleIn, TokensIn
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
+
+from core import auth, config, prices, registry, store
+from .schemas import BalanceIn, BanIn, BroadcastIn, RoleIn, TokensIn
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -14,6 +18,62 @@ async def stats(user: dict = Depends(auth.require_admin)) -> dict:
     return {"stats": await store.global_stats(),
             "providers": {k: v.available for k, v in registry.PROVIDERS.items()},
             "beta": config.BETA_MODE}
+
+
+@router.get("/usage")
+async def usage(days: int = Query(7, ge=0, le=3650),
+                user: dict = Depends(auth.require_admin)) -> dict:
+    """Расход по пользователям, моделям и провайдерам за период."""
+    data = await store.admin_usage(days)
+    data["prices"] = prices.price_table()
+    data["provider_balances"] = await store.all_provider_balances()
+    data["provider_status"] = {
+        key: {
+            "label": prov.label,
+            "available": prov.available,
+            "env": prov.env_name,
+            "auto_balance": False,
+        }
+        for key, prov in registry.PROVIDERS.items()
+    }
+    return data
+
+
+@router.post("/usage/balance")
+async def set_balance(payload: BalanceIn,
+                      actor: dict = Depends(auth.require_admin)) -> dict:
+    if payload.provider not in registry.PROVIDERS:
+        raise HTTPException(400, "Неизвестный провайдер")
+    if payload.amount < -1_000_000 or payload.amount > 1_000_000_000:
+        raise HTTPException(400, "Недопустимая сумма")
+    row = await store.set_provider_balance(payload.provider, payload.amount,
+                                           payload.note, int(actor["id"]))
+    return {"balance": row}
+
+
+@router.get("/usage.csv")
+async def usage_csv(days: int = Query(7, ge=0, le=3650),
+                    user: dict = Depends(auth.require_admin)) -> Response:
+    """Выгрузка «пользователь × модель» для таблиц."""
+    data = await store.admin_usage(days)
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";", lineterminator="\n")
+    writer.writerow(["user_id", "username", "first_name", "role", "model",
+                     "tokens_in", "tokens_out", "requests", "cost_rub"])
+    for row in data["users"]:
+        for model_key, stat in row["models"].items():
+            writer.writerow([
+                row["user_id"], row["username"] or "", row["first_name"] or "",
+                row["role"], model_key, stat["tokens_in"], stat["tokens_out"],
+                stat["requests"], f"{stat['cost_rub']:.4f}".replace(".", ","),
+            ])
+    body = "\ufeff" + buf.getvalue()  # BOM: Excel корректно читает кириллицу
+    stamp = data.get("since") or "all"
+    return Response(
+        content=body.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="neurofey-usage-{stamp}.csv"'},
+    )
 
 
 @router.get("/users")

@@ -43,6 +43,8 @@ class SettingsPatch(BaseModel):
     temperature: Optional[float] = Field(default=None, ge=0, le=2)
     top_p: Optional[float] = Field(default=None, gt=0, le=1)
     thinking: Optional[bool] = None
+    effort: Optional[str] = None
+    answer_length: Optional[str] = None
     agent: Optional[bool] = None
     search: Optional[bool] = None
     max_tokens: Optional[int] = Field(default=None, ge=64, le=65536)
@@ -86,6 +88,12 @@ class TokensIn(BaseModel):
 
 class BroadcastIn(BaseModel):
     text: str = Field(min_length=1, max_length=3500)
+
+
+class BalanceIn(BaseModel):
+    provider: str = Field(min_length=2, max_length=40)
+    amount: float = 0.0
+    note: str = Field(default="", max_length=200)
 
 
 class AnyDict(BaseModel):
