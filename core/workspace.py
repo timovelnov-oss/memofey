@@ -168,7 +168,10 @@ def read_text(user_id: int, rel: str) -> str:
         if doc_extract.can_extract(rel):
             text = doc_extract.extract(rel, data)
             if text:
-                return text
+                # Документ на 300 страниц иначе улетал бы целиком: раньше
+                # обрезка стояла только для обычных текстовых файлов, и
+                # большой docx/pptx переполнял контекст модели.
+                return _clip(text)
     except Exception:  # noqa: BLE001
         pass
     for enc in ("utf-8", "utf-8-sig", "cp1251", "latin-1"):
@@ -179,6 +182,11 @@ def read_text(user_id: int, rel: str) -> str:
             continue
     else:
         raise WorkspaceError("Не удалось декодировать текст.")
+    return _clip(text)
+
+
+def _clip(text: str) -> str:
+    """Обрезает текст до лимита чтения, чтобы не переполнять контекст."""
     if len(text) > MAX_TEXT_READ:
         return text[:MAX_TEXT_READ] + "\n[... обрезано по лимиту ...]"
     return text

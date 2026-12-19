@@ -107,7 +107,25 @@ async def send(chat_id: str, payload: SendIn,
         model = registry.get_model(payload.model)
         if model.key not in registry.MODELS:
             raise HTTPException(400, "Неизвестная модель")
-        settings = await store.update_settings(uid, {"model": model.key})
+        # Выбор модели из запроса запоминаем: следующий запрос без model
+        # должен идти туда же.
+        await store.update_settings(uid, {"model": model.key})
+        settings = await store.get_settings(uid)
+
+    # Перегенерация: тот же вопрос, но без нового сообщения пользователя.
+    # Иначе в переписке появлялся бы дубль вопроса при каждом нажатии.
+    if payload.regenerate:
+        await store.drop_last_answer(chat_id)
+        last = await store.last_user_message(chat_id)
+        if last is None:
+            raise HTTPException(400, "Нечего перегенерировать")
+        if not payload.text.strip():
+            payload.text = str(last.get("content") or "")
+
+    # Текст, который написал пользователь — до подмешивания содержимого
+    # файлов. Именно он идёт в заголовок чата и в переписку: иначе вопрос
+    # в чате заменялся бы 24 000 символов из PDF.
+    display_text = (payload.text or "").strip()
 
     attachments: list[dict] = []
     for fid in payload.file_ids:
@@ -169,15 +187,19 @@ async def send(chat_id: str, payload: SendIn,
         raise HTTPException(400, "Пустое сообщение")
 
     if chat["title"] in ("Новый чат", "") or int(chat.get("msg_count") or 0) == 0:
-        title = await agent.suggest_title(uid, payload.text or "Файлы")
+        title = await agent.suggest_title(uid, display_text or "Файлы")
         if title and title != chat["title"]:
             await store.rename_chat(chat_id, uid, title)
+
+    final_text = (payload.text or "").strip() or "Посмотри приложенные файлы"
 
     async def event_stream():
         yield _sse({"type": "start", "chat_id": chat_id})
         try:
-            async for event in agent.stream_answer(uid, chat_id, payload.text.strip(),
-                                                   attachments, source="app"):
+            async for event in agent.stream_answer(uid, chat_id, final_text,
+                                                   attachments, source="app",
+                                                   display_text=display_text or None,
+                                                   save_user=not payload.regenerate):
                 yield _sse(event)
         except asyncio.CancelledError:
             raise

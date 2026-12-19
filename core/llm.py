@@ -59,8 +59,16 @@ def _degrade(body: dict, err: str) -> bool:
             if body.pop(k, None) is not None:
                 changed = True
     if "max_tokens" in low and "max_tokens" in body:
-        body["max_completion_tokens"] = body.pop("max_tokens")
-        changed = True
+        # «max_tokens is too large: 16384 > 8192» — это не повод менять имя
+        # поля, а повод его уменьшить. Иначе агент с запасом на инструменты
+        # (16384) не работает с провайдером, у которого потолок 8192.
+        limit = _limit_from_error(err)
+        if limit and int(body.get("max_tokens") or 0) > limit:
+            body["max_tokens"] = limit
+            changed = True
+        else:
+            body["max_completion_tokens"] = body.pop("max_tokens")
+            changed = True
     if "max_completion_tokens" in low:
         body["max_tokens"] = body.pop("max_completion_tokens", body.get("max_tokens", 2048))
         changed = True
@@ -78,6 +86,25 @@ def _degrade(body: dict, err: str) -> bool:
             if body.pop(k, None) is not None:
                 changed = True
     return changed
+
+
+def _limit_from_error(err: str) -> Optional[int]:
+    """Достаёт потолок из «max_tokens is too large: 16384 > 8192»."""
+    import re
+
+    low = (err or "").lower()
+    if not any(k in low for k in ("too large", "exceeds", "maximum", "max is", "greater")):
+        return None
+    match = re.search(r">\s*(\d+)", err or "")
+    if not match:
+        match = re.search(r"(?:maximum|max)\D{0,20}(\d{3,6})", err or "", re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        value = int(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    return value if 256 <= value <= 200_000 else None
 
 
 def _provider(model: registry.Model) -> registry.Provider:
@@ -151,6 +178,7 @@ async def stream_chat(model: registry.Model, messages: list, *,
         usage: dict = {}
         tool_acc: dict[int, dict] = {}
         finished = False
+        shown = False
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream("POST", provider.url, headers=_headers(provider),
@@ -190,6 +218,7 @@ async def stream_chat(model: registry.Model, messages: list, *,
                             piece = delta.get("content") or ""
                             if piece:
                                 text_parts.append(piece)
+                                shown = True
                                 yield {"type": "delta", "text": piece}
                             for tc in delta.get("tool_calls") or []:
                                 idx = int(tc.get("index") or 0)
@@ -206,15 +235,23 @@ async def stream_chat(model: registry.Model, messages: list, *,
         except LLMError as exc:
             if exc.status == 400 and attempt < 2 and _degrade(body, str(exc)):
                 last_error = str(exc)
+                # Уже отправленный в чат текст повтором не исправить:
+                # он остался на экране, и новый ответ пристроится к нему.
+                if shown:
+                    yield {"type": "reset"}
                 continue
             if exc.retryable and attempt < 2:
                 last_error = str(exc)
+                if shown:
+                    yield {"type": "reset"}
                 await _sleep(2.0 + attempt * 2)
                 continue
             raise
         except httpx.HTTPError as exc:
             last_error = f"Сеть: {str(exc)[:150]}"
             if attempt < 2:
+                if shown:
+                    yield {"type": "reset"}
                 await _sleep(2.0)
                 continue
             raise LLMError(last_error, status=0, retryable=True) from exc

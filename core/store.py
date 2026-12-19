@@ -538,6 +538,43 @@ async def delete_messages_from(chat_id: str, message_id: str) -> int:
         return cur2.rowcount or 0
 
 
+async def drop_last_answer(chat_id: str) -> int:
+    """Убирает последний ответ ассистента: для «перегенерировать».
+
+    Без этого повторный ответ добавлялся к чату вторым сообщением, и в
+    истории оставались оба варианта — переписка пухла, а модель на
+    следующем шаге видела два противоречащих ответа подряд.
+    """
+    msgs = await list_messages(chat_id)
+    cut = None
+    for msg in reversed(msgs):
+        if msg["role"] == "assistant":
+            cut = msg["id"]
+            break
+        if msg["role"] == "user":
+            break
+    if not cut:
+        return 0
+    return await delete_messages_from(chat_id, cut)
+
+
+async def last_user_message(chat_id: str) -> Optional[dict]:
+    """Последнее сообщение пользователя — что повторить при перегенерации."""
+    c = conn()
+    cur = await c.execute(
+        """SELECT * FROM messages WHERE chat_id=? AND role='user'
+           ORDER BY seq DESC LIMIT 1""", (chat_id,))
+    row = await cur.fetchone()
+    if not row:
+        return None
+    out = dict(row)
+    try:
+        out["meta"] = json.loads(out.get("meta") or "{}")
+    except ValueError:
+        out["meta"] = {}
+    return out
+
+
 # --------------------------------------------------------------------------
 # Лимиты
 # --------------------------------------------------------------------------

@@ -20,7 +20,8 @@ AGENT_SYSTEM = (
     "2. Изменить файл — read_file, потом write_file целиком (или edit_file).\n"
     "3. Документ или презентацию — один вызов create_document: name с расширением, "
     "title и sections = [{heading, bullets: [...]}]. Каждый элемент sections — отдельный "
-    "слайд или раздел. Количество слайдов = количество элементов sections.\n"
+    "содержательный слайд или раздел, а титульный слайд в pptx добавляется сам. "
+    "Поэтому если просят N слайдов, передай N-1 разделов.\n"
     "4. Картинку в pptx/docx/pdf — attach_image(document, image). "
     "Можно передать image_paths прямо в create_document.\n"
     "5. Архив — zip_files(paths, zip_name).\n"
@@ -29,6 +30,14 @@ AGENT_SYSTEM = (
     "создавать одноразовые файлы-проверки, дублировать файл под другим именем. "
     "Библиотеки проверены — файл создаётся корректно с первого раза.\n"
     "8. Ответ = только короткий итог (1-2 предложения). Без markdown и без пересказа кода.\n"
+    "9. Если инструмент вернул ошибку — не повторяй тот же вызов с теми же аргументами. "
+    "Исправь аргументы или объясни проблему в ответе.\n"
+    "10. «Сделай/создай презентацию, документ или файл NAME» — это всегда создание "
+    "нового файла через create_document или write_file. Не ищи NAME в папке и не отвечай "
+    "«файла нет»: если его нет, ты его как раз и создаёшь. Пустая папка — не повод "
+    "отказаться от работы.\n"
+    "11. Один list_files в начале — достаточно. Не повторяй просмотр папки: "
+    "содержимое не изменилось, ты только тратишь шаги.\n"
 )
 
 CHAT_SYSTEM = (
@@ -151,6 +160,7 @@ class AgentContext:
         self.settings = settings
         self.source = source
         self.files_touched: list[str] = []
+        self.deleted: list[str] = []
         self.sources: list[str] = []
 
     @property
@@ -174,6 +184,25 @@ class AgentContext:
     def save_text(self, rel: str, text: str) -> dict:
         return self.save(rel, text.encode("utf-8"))
 
+    def touch(self, path: str) -> None:
+        """Отмечает файл как созданный/изменённый, без повторов.
+
+        Агент часто пишет один и тот же файл несколько раз (исправляет,
+        пересобирает документ). В списке файлов к ответу он должен
+        появиться один раз, а не пять.
+        """
+        if not path:
+            return
+        if path in self.deleted:
+            self.deleted.remove(path)
+        if path not in self.files_touched:
+            self.files_touched.append(path)
+
+    def forget(self, path: str) -> None:
+        """Удалённый файл убираем из итогов: его больше нет на диске."""
+        if path in self.files_touched:
+            self.files_touched.remove(path)
+
 
 async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
     try:
@@ -188,7 +217,7 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
 
         if name == "write_file":
             res = ctx.save_text(str(args["path"]), str(args.get("content") or ""))
-            ctx.files_touched.append(res["path"])
+            ctx.touch(res["path"])
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
         if name == "edit_file":
@@ -199,19 +228,23 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
             if find not in text:
                 return json.dumps({"error": "Фрагмент не найден."}, ensure_ascii=False)
             res = ctx.save_text(path, text.replace(find, repl, 1))
-            ctx.files_touched.append(res["path"])
+            ctx.touch(res["path"])
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
         if name == "rename_file":
-            res = workspace.rename(ctx.user_id, str(args["path"]), str(args["new_name"]))
-            ctx.files_touched.append(res["new"])
+            old = str(args["path"])
+            res = workspace.rename(ctx.user_id, old, str(args["new_name"]))
+            ctx.forget(old)
+            ctx.touch(res["new"])
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
         if name == "delete_file":
             if not ctx.settings.get("agent_allow_delete", True):
                 return json.dumps({"error": "Удаление отключено в настройках."},
                                   ensure_ascii=False)
-            res = workspace.delete(ctx.user_id, str(args["path"]))
+            path = str(args["path"])
+            res = workspace.delete(ctx.user_id, path)
+            ctx.forget(path)
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
         if name == "make_dir":
@@ -226,7 +259,7 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
                                       str(args.get("zip_name") or "archive.zip"),
                                       quota_mb=ctx.quota_mb,
                                       allow_any_ext=ctx.allow_any_ext)
-            ctx.files_touched.append(res["path"])
+            ctx.touch(res["path"])
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
         if name == "unzip":
@@ -248,7 +281,7 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
             if not name.lower().endswith(real_ext):
                 name = name.rsplit(".", 1)[0] + real_ext
             res = ctx.save(name, data)
-            ctx.files_touched.append(res["path"])
+            ctx.touch(res["path"])
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
         if name == "attach_image":
@@ -269,7 +302,7 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
                 res = ctx.save_text(doc_rel, text + mark)
             else:
                 return json.dumps({"error": f"Не умею вставлять в {ext}"}, ensure_ascii=False)
-            ctx.files_touched.append(res["path"])
+            ctx.touch(res["path"])
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
 
         if name == "web_search":
@@ -293,12 +326,23 @@ async def _run_tool(ctx: AgentContext, name: str, args: dict) -> str:
                           ensure_ascii=False)
 
 
+# Инструменты, меняющие состояние. После них повторный read_file —
+# законный вызов, а не зацикливание.
+_MUTATING_TOOLS = {
+    "write_file", "edit_file", "rename_file", "delete_file", "make_dir",
+    "zip_files", "unzip", "create_document", "attach_image",
+}
+
+
 def _active_tools(settings: dict) -> list[dict]:
     """Инструменты с учётом выключенных пользователем и запрета удаления."""
     disabled = set(settings.get("agent_disabled_tools") or [])
     if not settings.get("agent_allow_delete", True):
         disabled.add("delete_file")
-    if not settings.get("search"):
+    # Без ключа Tavily поиск всё равно вернёт «не задан TAVILY_API_KEY».
+    # Не показываем модели инструмент, которым нельзя воспользоваться:
+    # иначе она тратит шаг и токены на заведомо провальный вызов.
+    if not settings.get("search") or not config.TAVILY_API_KEY:
         disabled.add("web_search")
     return [t for t in TOOLS if t["function"]["name"] not in disabled]
 
@@ -313,6 +357,13 @@ def _system_prompt(settings: dict, agent: bool, search: bool) -> str:
                  "например uploads/photo.jpg или отчёт.docx. "
                  "pdf, docx, xlsx и pptx читаются как текст через read_file — "
                  "не пытайся распаковывать их как zip.")
+        # Переключатель «Автоматически архивировать» раньше ни на что не влиял:
+        # он был в настройках и в интерфейсе, но сервер его не читал.
+        if settings.get("agent_auto_zip", True):
+            base += ("\nЕсли по просьбе создаёшь несколько файлов, в конце упакуй "
+                     "их в один zip через zip_files — так удобнее скачать.")
+        else:
+            base += "\nНе создавай архивы, если об этом не просят."
     if search:
         base += SEARCH_SUFFIX
     return base
@@ -369,8 +420,16 @@ def _effort_for(settings: dict) -> str:
 
 async def stream_answer(user_id: int, chat_id: str, user_text: str,
                         attachments: Optional[list[dict]] = None,
-                        source: str = "app") -> AsyncIterator[dict]:
-    """Главный вход. Генерирует события для SSE."""
+                        source: str = "app",
+                        display_text: Optional[str] = None,
+                        save_user: bool = True) -> AsyncIterator[dict]:
+    """Главный вход. Генерирует события для SSE.
+
+    user_text — то, что видит модель: вопрос плюс извлечённый текст файлов.
+    display_text — то, что сохраняется в переписке и видно пользователю.
+    Без него вложение с 24 000 символов текста показывалось бы в чате
+    как сообщение пользователя вместо его вопроса.
+    """
     user = await store.ensure_user(user_id)
     if user.get("banned"):
         yield {"type": "error", "message": "Доступ заблокирован."}
@@ -412,16 +471,23 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
     else:
         messages.append({"role": "user", "content": user_content})
 
-    await store.add_message(chat_id, "user", user_content or "Посмотри файлы.",
-                            {"attachments": [a.get("name") for a in (attachments or [])]})
+    user_saved: Optional[dict] = None
+    if save_user:
+        user_saved = await store.add_message(
+            chat_id, "user",
+            (display_text if display_text is not None else user_content) or "Посмотри файлы.",
+            {"attachments": [a.get("name") for a in (attachments or [])]})
 
     # Сообщение из приложения должно попасть и в контекст бота,
     # иначе в Telegram он не будет знать, о чём говорили.
-    if source == "app":
+    # При перегенерации повтор не шлём: в боте уже есть этот вопрос.
+    if source == "app" and save_user:
         try:
             from . import bridge
-            await asyncio.to_thread(bridge.feed_user, user_id,
-                                    user_text or "Посмотри файлы.")
+            await asyncio.to_thread(
+                bridge.feed_user, user_id,
+                (display_text if display_text is not None else user_text)
+                or "Посмотри файлы.")
         except Exception:  # noqa: BLE001
             pass
 
@@ -444,17 +510,25 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
     totals_in = totals_out = 0
     final_text = ""
     step = 0
+    pending_in = 0      # токены шага, который ещё не завершился
+    pending_out = 0
     tool_log: list[dict] = []
+    seen_calls: set[tuple] = set()
     swaps = 0
     started = time.monotonic()
 
     try:
         while step <= (max_steps if agent else 0):
-            use_tools = agent
+            # На последнем разрешённом шаге инструменты отключаем: иначе
+            # модель снова попросит инструмент, цикл закончится, и
+            # пользователь получит пустое «Готово.» вместо результата.
+            use_tools = agent and step < max_steps
             tool_calls: list[dict] = []
             text_parts: list[str] = []
             usage: dict = {}
             swapped = False
+            pending_in = llm.messages_tokens(messages)
+            pending_out = 0
 
             try:
                 async for event in llm.stream_chat(
@@ -468,11 +542,18 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
                 ):
                     if event["type"] == "delta":
                         text_parts.append(event["text"])
+                        pending_out += len(event["text"])
                         if settings.get("stream", True):
                             yield {"type": "delta", "text": event["text"]}
                     elif event["type"] == "reasoning":
                         if settings.get("reasoning_view", True):
                             yield {"type": "reasoning", "text": event["text"]}
+                    elif event["type"] == "reset":
+                        # Провайдер оборвался, запрос повторяется: старый
+                        # текст на экране уже не относится к ответу.
+                        text_parts.clear()
+                        final_text = ""
+                        yield {"type": "reset"}
                     elif event["type"] == "done":
                         tool_calls = event.get("tool_calls") or []
                         usage = event.get("usage") or {}
@@ -502,8 +583,12 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
                 continue
 
             registry.mark_alive(model.provider)
-            totals_in += int(usage.get("tokens_in") or 0)
+            # Если провайдер не прислал usage (стрим оборвался), считаем
+            # по оценке: иначе бесплатно генерировать можно обрывом связи.
+            totals_in += int(usage.get("tokens_in") or pending_in or 0)
             totals_out += int(usage.get("tokens_out") or 0)
+            pending_in = 0
+            pending_out = 0
 
             if tool_calls and use_tools:
                 messages.append({"role": "assistant", "content": final_text,
@@ -517,7 +602,25 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
                         args = {}
                     yield {"type": "tool", "name": name, "args": args,
                            "label": _tool_label(name, args)}
-                    result = await _run_tool(ctx, name, args)
+                    # Модель иногда зацикливается: один и тот же list_files
+                    # подряд на всех шагах. Результат не изменится, поэтому
+                    # второй такой вызов не выполняем, а подсказываем модели
+                    # перейти к делу — иначе тратятся шаги и токены.
+                    signature = (name, json.dumps(args, sort_keys=True,
+                                                  ensure_ascii=False))
+                    blocked = signature in seen_calls
+                    # После изменения файлов старые подписи уже не означают
+                    # то же самое: перечитать файл после правки — нормально.
+                    if name in _MUTATING_TOOLS:
+                        seen_calls.clear()
+                    if blocked:
+                        result = json.dumps(
+                            {"error": "Этот вызов уже был, результат тот же. "
+                                      "Действуй иначе: создай файл или дай ответ."},
+                            ensure_ascii=False)
+                    else:
+                        seen_calls.add(signature)
+                        result = await _run_tool(ctx, name, args)
                     ok = not result.strip().startswith('{"error"')
                     tool_log.append({"name": name, "label": _tool_label(name, args),
                                      "ok": ok})
@@ -569,6 +672,7 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
         state = await store.limit_state(user_id)
         yield {"type": "done", "message": saved, "files": ctx.files_touched,
                "sources": ctx.sources[:5], "limits": state,
+               "user": user_saved,
                "usage": {"tokens_in": totals_in, "tokens_out": totals_out,
                          "model": model.key, "cost_rub": cost,
                          "elapsed_ms": elapsed_ms, "steps": step}}
@@ -577,11 +681,44 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
         msg = str(exc)
         if exc.status in (401, 403):
             msg += f" — проверь ключ {registry.PROVIDERS[model.provider].env_name}."
+        # Токены на уже выполненные шаги провайдер списал, даже если ответ
+        # не дошёл. Без этой записи лимит обходился бы сбоями подряд.
+        await _record_spent(user_id, model, totals_in + pending_in,
+                            totals_out + _pending_out(pending_out), chat_id)
         yield {"type": "error", "message": msg}
     except asyncio.CancelledError:
+        # Пользователь нажал «Стоп»: генерация прекращена, но запрос к
+        # провайдеру уже ушёл и токены потрачены. Списываем их, иначе
+        # отмена ответа была бы бесплатной.
+        try:
+            await asyncio.shield(
+                _record_spent(user_id, model, totals_in + pending_in,
+                              totals_out + _pending_out(pending_out), chat_id))
+        except Exception:  # noqa: BLE001
+            pass
         raise
     except Exception as exc:  # noqa: BLE001
+        await _record_spent(user_id, model, totals_in + pending_in,
+                            totals_out + _pending_out(pending_out), chat_id)
         yield {"type": "error", "message": f"Сбой: {type(exc).__name__}: {str(exc)[:200]}"}
+
+
+def _pending_out(chars: int) -> int:
+    """Оценка токенов уже полученного, но не завершённого ответа."""
+    return max(1, chars // 3) if chars > 0 else 0
+
+
+async def _record_spent(user_id: int, model, tokens_in: int, tokens_out: int,
+                        chat_id: str) -> None:
+    """Списывает токены, не давая ошибке записи сломать ответ."""
+    if not tokens_in and not tokens_out:
+        return
+    try:
+        row = await store.get_chat(chat_id) or {}
+        await store.record_usage(user_id, model.key, tokens_in, tokens_out,
+                                 chat_id=chat_id, chat_title=row.get("title"))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _tool_label(name: str, args: dict) -> str:
