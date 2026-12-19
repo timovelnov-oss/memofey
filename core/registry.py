@@ -263,3 +263,41 @@ def public_catalog() -> list[dict]:
 
 def price_key(model: Model) -> str:
     return model.model_id if model.provider == "apilsin" else f"{model.provider}:{model.model_id}"
+
+
+# --------------------------------------------------------------------------
+# Множители: их правит супер-админ из приложения.
+#
+# Значение живёт в базе и накладывается поверх значений из кода при старте,
+# а при правке — сразу на объект модели, поэтому новый множитель начинает
+# действовать на следующий же запрос, без перезапуска сервера.
+# Шаг — 0,1: админке незачем ловить хвосты вида 1.3000000000000003.
+# --------------------------------------------------------------------------
+
+MULTIPLIER_STEP = 0.1
+MULTIPLIER_MIN = 0.0
+MULTIPLIER_MAX = 100.0
+
+
+def round_multiplier(value: float) -> float:
+    """Округление до одного знака: 1.24 → 1.2, 1.25 → 1.3."""
+    return round(float(value) / MULTIPLIER_STEP) * MULTIPLIER_STEP
+
+
+def set_multiplier(model_key: str, value: float) -> Optional[Model]:
+    """Применить множитель к модели. None — такой модели нет."""
+    model = MODELS.get(model_key)
+    if not model:
+        return None
+    model.multiplier = round_multiplier(
+        max(MULTIPLIER_MIN, min(MULTIPLIER_MAX, float(value))))
+    return model
+
+
+def apply_stored_multipliers(stored: dict) -> None:
+    """Наложить множители из базы при старте сервера."""
+    for key, value in (stored or {}).items():
+        try:
+            set_multiplier(str(key), float(value))
+        except (TypeError, ValueError):
+            continue

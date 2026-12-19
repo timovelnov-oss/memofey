@@ -84,6 +84,15 @@ CREATE TABLE IF NOT EXISTS provider_balance (
     updated_at REAL NOT NULL DEFAULT 0
 );
 
+-- Множители моделей, которые супер-админ меняет из приложения.
+-- Значение хранится отдельно от кода: перезапуск сервера его не сбрасывает.
+CREATE TABLE IF NOT EXISTS model_multiplier (
+    model_key  TEXT PRIMARY KEY,
+    multiplier REAL NOT NULL,
+    updated_at REAL NOT NULL DEFAULT 0,
+    updated_by INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS usage_events (
     id         TEXT PRIMARY KEY,
     user_id    INTEGER NOT NULL,
@@ -982,6 +991,37 @@ async def all_provider_balances() -> dict[str, dict]:
             d["updated_at"] = iso(float(d["updated_at"]))
         out[d["provider"]] = d
     return out
+
+
+# --------------------------------------------------------------------------
+# Множители моделей: значение правит супер-админ, хранится в базе
+# --------------------------------------------------------------------------
+
+async def model_multipliers() -> dict[str, float]:
+    """Сохранённые множители. Нет записи — действует значение из кода."""
+    c = conn()
+    cur = await c.execute("SELECT model_key, multiplier FROM model_multiplier")
+    return {r["model_key"]: float(r["multiplier"]) for r in await cur.fetchall()}
+
+
+async def set_model_multiplier(model_key: str, multiplier: float,
+                               actor: int) -> dict:
+    async with tx() as c:
+        await c.execute(
+            """INSERT INTO model_multiplier (model_key, multiplier, updated_at, updated_by)
+               VALUES (?,?,?,?)
+               ON CONFLICT(model_key) DO UPDATE SET
+                 multiplier=excluded.multiplier,
+                 updated_at=excluded.updated_at,
+                 updated_by=excluded.updated_by""",
+            (model_key, float(multiplier), now(), int(actor)),
+        )
+        await c.execute(
+            "INSERT INTO audit (id, actor, action, target, data, created_at) VALUES (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, int(actor), "model_multiplier", None,
+             json.dumps({"model_key": model_key, "multiplier": multiplier}), now()),
+        )
+    return {"model_key": model_key, "multiplier": float(multiplier)}
 
 
 # --------------------------------------------------------------------------

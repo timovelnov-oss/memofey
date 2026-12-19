@@ -354,3 +354,107 @@ async def probe_models(model: Optional[registry.Model] = None) -> dict:
         except httpx.HTTPError as exc:
             out[key] = {"ok": False, "error": str(exc)[:100]}
     return out
+
+
+# --------------------------------------------------------------------------
+# Остаток на счетах провайдеров.
+#
+# Провайдеры отдают баланс в разных единицах: Apilsin — рубли, Octav —
+# токены. Поэтому наружу уходит не одно число, а «сколько и чего», и
+# приложение показывает единицы явно, без догадок.
+#
+# Любая ошибка сети или неожиданный формат не должны ломать админку:
+# возвращаем ok=False и текст причины, остальные блоки экрана рисуются.
+# --------------------------------------------------------------------------
+
+def _pick_number(data: dict) -> tuple[Optional[float], str]:
+    """Достаёт из ответа провайдера первое похожее на баланс число."""
+    if not isinstance(data, dict):
+        return None, ""
+
+    # Провайдеры охотно заворачивают полезное в data / result / account.
+    sources = [data]
+    for key in ("data", "result", "account", "user", "balance", "credits"):
+        nested = data.get(key)
+        if isinstance(nested, dict):
+            sources.append(nested)
+
+    keys = ("balance", "amount", "remaining", "credits", "credit",
+            "tokens", "token_balance", "tokens_left", "available", "rub",
+            "rubles", "money")
+    unit = ""
+    for src in sources:
+        for key in keys:
+            if key not in src:
+                continue
+            value = src[key]
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                return float(value), unit
+            if isinstance(value, str):
+                try:
+                    return float(value.replace(",", ".")), unit
+                except ValueError:
+                    continue
+            if isinstance(value, dict):
+                inner, inner_unit = _pick_number(value)
+                if inner is not None:
+                    return inner, inner_unit
+    # Иногда единицы лежат рядом со значением.
+    for src in sources:
+        for key in ("currency", "unit", "denomination"):
+            if isinstance(src.get(key), str):
+                unit = src[key][:12]
+                break
+        if unit:
+            break
+    return None, unit
+
+
+async def provider_balance(provider: str) -> dict:
+    """Запрашивает остаток на счёте. Никогда не бросает исключение."""
+    # Единицу знаем всегда, даже при ошибке: приложение должно показать
+    # «— ₽» или «— токенов», а не угадывать, в чём измеряется остаток.
+    unit = {"apilsin": "rub", "octav": "tokens"}.get(provider, "")
+
+    prov = registry.PROVIDERS.get(provider)
+    if not prov:
+        return {"ok": False, "error": "неизвестный провайдер", "unit": unit}
+    if not prov.available:
+        return {"ok": False, "error": f"нет {prov.env_name}", "unit": unit}
+
+    if provider == "apilsin":
+        url = config.APILSIN_BALANCE_URL
+    elif provider == "octav":
+        url = config.OCTAV_BALANCE_URL
+    else:
+        # У Groq бесплатный лимит запросов, денежного счёта нет.
+        return {"ok": False, "error": "баланс не ведётся", "unit": ""}
+
+    try:
+        timeout = httpx.Timeout(20.0, connect=8.0)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            resp = await client.get(
+                url, headers={**_HEADERS,
+                              "Authorization": f"Bearer {prov.api_key}",
+                              "x-api-key": prov.api_key,
+                              "Accept": "application/json"})
+    except httpx.HTTPError as exc:
+        return {"ok": False, "error": f"Сеть: {str(exc)[:120]}", "unit": unit}
+
+    if resp.status_code != 200:
+        return {"ok": False,
+                "error": _extract_error(resp.status_code, resp.text)[:200],
+                "unit": unit}
+
+    try:
+        data = resp.json()
+    except ValueError:
+        return {"ok": False, "error": "ответ не JSON", "unit": unit}
+
+    amount, parsed_unit = _pick_number(data)
+    if amount is None:
+        return {"ok": False, "error": "баланс не найден в ответе", "unit": unit}
+    return {"ok": True, "amount": amount, "unit": parsed_unit or unit,
+            "raw": data}

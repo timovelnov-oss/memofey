@@ -8,7 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
-from core import agent, auth, config, registry, store, workspace
+from core import agent, auth, config, images, registry, store, workspace
 from .schemas import ChatCreateIn, ChatPatchIn, SendIn
 
 router = APIRouter(prefix="/api/chats", tags=["chats"])
@@ -118,8 +118,12 @@ async def send(chat_id: str, payload: SendIn,
             try:
                 import base64
                 data = workspace.read_bytes(uid, row["path"])
-                attachments.append({"name": row["name"], "path": row["path"],
-                                    "mime": row["mime"],
+                # HEIC с iPhone провайдеры не принимают: приводим к JPEG
+                # здесь, чтобы пользователю не пришлось конвертировать самому.
+                data, mime, name = images.prepare(
+                    row["name"], data, row.get("mime") or "")
+                attachments.append({"name": name, "path": row["path"],
+                                    "mime": mime,
                                     "image_b64": base64.b64encode(data).decode("ascii")})
                 continue
             except workspace.WorkspaceError:

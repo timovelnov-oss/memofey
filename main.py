@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from core import config, store  # noqa: E402
+from core import config, registry, store  # noqa: E402
 from api import admin, auth_routes, chats, core_routes, files, support  # noqa: E402
 
 # Бот и приложение должны смотреть в одну папку данных (контекст бота + база).
@@ -34,6 +34,12 @@ bot_app = None
 async def lifespan(app: FastAPI):
     global bot_app
     await store.init()
+    # Множители живут в базе: без этого правка из админки пропадала бы
+    # после перезапуска Render и модель снова считалась бы по коду.
+    try:
+        registry.apply_stored_multipliers(await store.model_multipliers())
+    except Exception as exc:  # noqa: BLE001
+        log.warning("множители не применены: %s", exc)
     problems = config.validate()
     for problem in problems:
         log.warning("конфиг: %s", problem)

@@ -82,9 +82,13 @@ GROQ_API_KEY = _env("GROQ_API_KEY")
 
 APILSIN_API_URL = _env("APILSIN_API_URL", "https://apils.in/v1/chat/completions")
 APILSIN_API_KEY = _env("APILSIN_API_KEY")
+# Баланс счёта в рублях. Если провайдер поменяет путь — правится из env.
+APILSIN_BALANCE_URL = _env("APILSIN_BALANCE_URL", "https://apils.in/v1/balance")
 
 OCTAV_API_URL = _env("OCTAV_API_URL", "https://octavapi.shop/v1/chat/completions")
 OCTAV_API_KEY = _env("OCTAV_API_KEY")
+# Остаток токенов на счёте Octav.
+OCTAV_BALANCE_URL = _env("OCTAV_BALANCE_URL", "https://octavapi.shop/v1/account")
 
 TAVILY_API_KEY = _env("TAVILY_API_KEY")
 TAVILY_URL = "https://api.tavily.com/search"

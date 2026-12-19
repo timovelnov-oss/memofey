@@ -1,6 +1,7 @@
 """Админка: юзеры, роли, баны, токены, статистика, рассылка, аудит."""
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 from typing import Optional
@@ -8,8 +9,9 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 
-from core import auth, config, prices, registry, store
-from .schemas import BalanceIn, BanIn, BroadcastIn, RoleIn, TokensIn
+from core import auth, config, llm, prices, registry, store
+from .schemas import (BalanceIn, BanIn, BroadcastIn, MultiplierIn, RoleIn,
+                      TokensIn)
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -33,7 +35,7 @@ async def usage(days: int = Query(7, ge=0, le=3650),
             "label": prov.label,
             "available": prov.available,
             "env": prov.env_name,
-            "auto_balance": False,
+            "auto_balance": key in ("apilsin", "octav"),
         }
         for key, prov in registry.PROVIDERS.items()
     }
@@ -51,7 +53,68 @@ async def usage(days: int = Query(7, ge=0, le=3650),
     }
     data["events"] = await store.admin_usage_events(days, 200)
     data["support_unread"] = await _support_unread_total()
+    data["multipliers"] = _multipliers_view()
     return data
+
+
+def _multipliers_view() -> list[dict]:
+    """Модели с текущим множителем — для правки из админки."""
+    return [{
+        "key": m.key,
+        "label": m.label,
+        "provider": m.provider,
+        "provider_label": registry.PROVIDERS[m.provider].label,
+        "multiplier": round(float(m.multiplier), 1),
+        "free": m.free,
+    } for m in registry.MODELS.values()]
+
+
+@router.get("/balances")
+async def balances(user: dict = Depends(auth.require_superadmin)) -> dict:
+    """Остаток на счетах провайдеров: рубли у Apilsin, токены у Octav.
+
+    Запрашивается отдельным блоком, чтобы медленный ответ провайдера
+    не задерживал всю статистику.
+    """
+    apilsin, octav = await asyncio.gather(
+        llm.provider_balance("apilsin"),
+        llm.provider_balance("octav"),
+        return_exceptions=True,
+    )
+    out = {}
+    units = {"apilsin": "rub", "octav": "tokens"}
+    for key, res in (("apilsin", apilsin), ("octav", octav)):
+        if isinstance(res, Exception):
+            out[key] = {"ok": False, "error": str(res)[:160],
+                        "unit": units[key]}
+        else:
+            res.pop("raw", None)  # сырой ответ наружу не нужен
+            res.setdefault("unit", units[key])
+            out[key] = res
+    return {"balances": out,
+            "manual": await store.all_provider_balances()}
+
+
+@router.post("/multipliers")
+async def set_multiplier(payload: MultiplierIn,
+                         actor: dict = Depends(auth.require_superadmin)) -> dict:
+    """Множитель модели с шагом 0,1. Влияет на расход дневного лимита."""
+    model = registry.MODELS.get(payload.model_key)
+    if not model:
+        raise HTTPException(404, "Модель не найдена")
+    if model.free:
+        raise HTTPException(
+            400, "Бесплатная модель не тратит лимит — множитель не нужен")
+    if not (registry.MULTIPLIER_MIN <= payload.multiplier <= registry.MULTIPLIER_MAX):
+        raise HTTPException(
+            400, f"Множитель должен быть от {registry.MULTIPLIER_MIN:g} "
+                 f"до {registry.MULTIPLIER_MAX:g}")
+
+    updated = registry.set_multiplier(payload.model_key, payload.multiplier)
+    row = await store.set_model_multiplier(
+        payload.model_key, updated.multiplier, int(actor["id"]))
+    return {"model_key": row["model_key"], "multiplier": row["multiplier"],
+            "multipliers": _multipliers_view()}
 
 
 async def _support_unread_total() -> int:
