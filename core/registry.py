@@ -80,7 +80,7 @@ _DEFAULT_MODELS: list[Model] = [
         provider="apilsin",
         model_id=os.getenv("APILSIN_MODEL_ASTRA", "gpt-6.3-astra"),
         multiplier=15.0,
-        note="Топовая модель. Множитель 15.",
+        note="Топовая модель. Дорогая: одна поездка съедает много лимита.",
     ),
     Model(
         key="qwen-3.8-max",
@@ -102,7 +102,7 @@ _DEFAULT_MODELS: list[Model] = [
         provider="octav",
         model_id="gpt-6.3-astra",
         multiplier=1.0,
-        note="Octav. Множитель 1.",
+        note="Octav.",
     ),
     Model(
         key="octav-qwen-3.8-max",
@@ -110,7 +110,7 @@ _DEFAULT_MODELS: list[Model] = [
         provider="octav",
         model_id="qwen-3.8-max",
         multiplier=1.0,
-        note="Octav. Множитель 1.",
+        note="Octav.",
     ),
     Model(
         key="octav-deepseek-v4.1-flash",
@@ -118,7 +118,7 @@ _DEFAULT_MODELS: list[Model] = [
         provider="octav",
         model_id="deepseek-v4.1-flash",
         multiplier=1.0,
-        note="Octav. Множитель 1.",
+        note="Octav.",
     ),
 ]
 
@@ -275,7 +275,9 @@ def price_key(model: Model) -> str:
 # --------------------------------------------------------------------------
 
 MULTIPLIER_STEP = 0.1
-MULTIPLIER_MIN = 0.0
+# Пол не нулевой: при множителе 0 weighted всегда 0 и дневной лимит
+# не исчерпывается никогда — платная модель стала бы безлимитной.
+MULTIPLIER_MIN = 0.1
 MULTIPLIER_MAX = 100.0
 
 

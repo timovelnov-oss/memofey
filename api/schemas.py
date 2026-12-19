@@ -99,7 +99,8 @@ class BalanceIn(BaseModel):
 class MultiplierIn(BaseModel):
     model_key: str = Field(min_length=2, max_length=80)
     # Шаг 0,1: поле принимает 1.2, 0.5, 15.0 — но не 1.23.
-    multiplier: float = Field(ge=0.0, le=100.0, multiple_of=0.1)
+    # Нижняя граница 0,1: при нуле токены не расходуют дневной лимит.
+    multiplier: float = Field(ge=0.1, le=100.0, multiple_of=0.1)
 
 
 class AnyDict(BaseModel):

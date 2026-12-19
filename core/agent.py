@@ -638,9 +638,9 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
             final_text = "Готово."
 
         _chat_row = await store.get_chat(chat_id) or {}
-        await store.record_usage(user_id, model.key, totals_in, totals_out,
-                                 chat_id=chat_id,
-                                 chat_title=_chat_row.get("title"))
+        usage_row = await store.record_usage(user_id, model.key, totals_in, totals_out,
+                                             chat_id=chat_id,
+                                             chat_title=_chat_row.get("title"))
         elapsed_ms = int((time.monotonic() - started) * 1000)
         cost = prices.cost_rub(model, totals_in, totals_out)
         meta = {
@@ -650,6 +650,12 @@ async def stream_answer(user_id: int, chat_id: str, user_text: str,
             "files": ctx.files_touched,
             "sources": ctx.sources[:5],
             "usage": {"tokens_in": totals_in, "tokens_out": totals_out},
+            # Множитель и списанное с лимита нужны в «Деталях запроса»:
+            # при множителе ≠ 1 токенов потрачено больше, чем ушло из
+            # дневного бюджета, и без этих двух чисел изменение остатка
+            # выглядит ошибкой.
+            "multiplier": float(model.multiplier),
+            "spent": float(usage_row.get("weighted") or 0),
             "cost_rub": cost,
             "elapsed_ms": elapsed_ms,
             "steps": step,
