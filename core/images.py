@@ -47,6 +47,37 @@ def _register_heif() -> None:
         pass
 
 
+def sniff_mime(data: bytes) -> Optional[str]:
+    """Формат картинки по сигнатуре байтов.
+
+    Android и браузеры шлют HEIC как `application/octet-stream`, и по типу
+    от клиента картинку не узнать. Сигнатура не врёт: без неё сервер считал
+    HEIC обычным файлом, не делал миниатюру и не конвертировал для модели.
+    """
+    if not data:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:4] == b"\x89PNG":
+        return "image/png"
+    if data[:4] in (b"GIF8",):
+        return "image/gif"
+    if data[:2] == b"BM":
+        return "image/bmp"
+    if len(data) > 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if len(data) > 12 and data[4:8] == b"ftyp":
+        brand = data[8:12].decode("ascii", "ignore").lower()
+        if brand in {"heic", "heix", "hevc", "heim", "heis",
+                     "hevm", "hevs", "mif1", "msf1"}:
+            return "image/heic"
+        if brand in {"avif", "avis"}:
+            return "image/avif"
+    if data[:4] in (b"II*\x00", b"MM\x00*"):
+        return "image/tiff"
+    return None
+
+
 def needs_convert(name: str, mime: str) -> bool:
     """Нужно ли перекодировать файл в JPEG."""
     if Path(name or "").suffix.lower() in CONVERT_EXTS:

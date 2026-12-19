@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import base64
 import io
+from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 
-from core import auth, config, store, workspace
+from core import auth, config, images, store, workspace
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 
@@ -79,6 +80,25 @@ async def upload(file: UploadFile = File(...),
         raise HTTPException(413, "Закончилось место в хранилище")
 
     name = workspace.sanitize(file.filename or "file.bin", "file.bin")
+
+    # Тип от клиента часто врёт: Android шлёт HEIC как
+    # application/octet-stream, а галерея — JPEG с именем .heic.
+    # Смотрим сигнатуру байтов: иначе картинка считается обычным файлом,
+    # миниатюры нет и модель её не видит.
+    declared = (file.content_type or "").strip().lower()
+    sniffed = images.sniff_mime(raw)
+    mime = sniffed or (declared if declared and declared != "application/octet-stream"
+                       else workspace.guess_mime(name))
+
+    # HEIC/HEIF провайдеры моделей не принимают: сразу сохраняем JPEG,
+    # чтобы и миниатюра, и просмотр в чате, и отправка модели работали.
+    if images.needs_convert(name, mime):
+        converted = images.to_jpeg(raw)
+        if converted:
+            raw = converted
+            mime = "image/jpeg"
+            name = f"{Path(name).stem or 'photo'}.jpg"
+
     # Не затираем одноимённый файл молча: добавляем «(2)», «(3)» и т.д.
     name = workspace.unique_name(uid, "uploads", name)
     rel = f"uploads/{name}"
@@ -88,7 +108,6 @@ async def upload(file: UploadFile = File(...),
     except workspace.WorkspaceError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    mime = file.content_type or workspace.guess_mime(name)
     row = await store.add_file(uid, name, saved["path"], len(raw), mime, chat_id)
     row["thumb"] = _thumb(raw) if mime.startswith("image/") else None
     row["is_text"] = workspace.is_text_ext(name)

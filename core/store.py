@@ -502,9 +502,17 @@ async def add_message(chat_id: str, role: str, content: str,
 
 
 async def list_messages(chat_id: str, limit: int = 500) -> list[dict]:
+    """Хвост переписки, а не её начало.
+
+    Раньше `ORDER BY created_at ASC LIMIT 500` отдавал первые 500 сообщений:
+    в длинном чате последние ответы не приходили, и пользователь видел
+    «чат не открывается» — история на месте, а свежего ответа нет.
+    """
     c = conn()
     cur = await c.execute(
-        "SELECT * FROM messages WHERE chat_id=? ORDER BY created_at ASC, seq ASC LIMIT ?",
+        """SELECT * FROM (SELECT * FROM messages WHERE chat_id=?
+                 ORDER BY created_at DESC, seq DESC LIMIT ?)
+           ORDER BY created_at ASC, seq ASC""",
         (chat_id, limit),
     )
     out = []
